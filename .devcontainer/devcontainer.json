@@ -1,0 +1,11 @@
+{
+  "name": "private-chat",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "postCreateCommand": "npm install -g wrangler@3",
+  "forwardPorts": [8787],
+  "customizations": {
+    "vscode": {
+      "extensions": ["dbaeumer.vscode-eslint"]
+    }
+  }
+}
