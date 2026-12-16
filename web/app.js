@@ -1,4 +1,4 @@
-const WORKER_URL = "https://private-chat-proxy.yourname.workers.dev";
+const WORKER_URL = "https://private-chat-proxy.rbx-factory-522f7c09.workers.dev";
 
 const SESSION_KEY = "chat.sessionId";
 const HISTORY_KEY = "chat.history";
