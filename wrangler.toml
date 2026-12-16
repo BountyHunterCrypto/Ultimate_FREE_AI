@@ -1,0 +1,12 @@
+name = "private-chat-proxy"
+main = "worker/src/index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "MEMORY"
+id = "PASTE_MEMORY_NAMESPACE_ID"
+
+[[kv_namespaces]]
+binding = "PROMPT"
+id = "PASTE_PROMPT_NAMESPACE_ID"
