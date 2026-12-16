@@ -1,4 +1,4 @@
-const PRIMARY_MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free";
+const PRIMARY_MODEL = "z-ai/glm-5.3:free";
 const FALLBACK_MODEL = "openai/gpt-4.1-mini";
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const RATE_LIMIT = 60;
@@ -54,7 +54,7 @@ async function callUpstream(env, model, messages) {
       "http-referer": env.ALLOWED_ORIGIN || "https://localhost",
       "x-title": "Private Chat",
     },
-    body: JSON.stringify({ model, messages, stream: true }),
+    body: JSON.stringify({ model, messages, stream: true, max_tokens: 2000 }),
   });
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => "");
