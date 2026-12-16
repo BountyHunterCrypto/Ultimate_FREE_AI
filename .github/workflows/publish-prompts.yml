@@ -30,10 +30,10 @@ jobs:
         run: node prompts/build.mjs
 
       - name: Publish system
-        run: npx --yes wrangler@3 kv key put "system" --path=prompts/.build/system.md --binding=PROMPT --remote
+        run: npx --yes wrangler@3 kv key put "system" --path=prompts/.build/system.md --binding=PROMPT
 
       - name: Publish prefill
-        run: npx --yes wrangler@3 kv key put "prefill" --path=prompts/.build/prefill.md --binding=PROMPT --remote
+        run: npx --yes wrangler@3 kv key put "prefill" --path=prompts/.build/prefill.md --binding=PROMPT
 
       - name: Publish meta
-        run: npx --yes wrangler@3 kv key put "meta" --path=prompts/.build/meta.json --binding=PROMPT --remote
+        run: npx --yes wrangler@3 kv key put "meta" --path=prompts/.build/meta.json --binding=PROMPT
