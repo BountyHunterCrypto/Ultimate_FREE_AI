@@ -5,8 +5,8 @@ workers_dev = true
 
 [[kv_namespaces]]
 binding = "MEMORY"
-id = "PASTE_MEMORY_NAMESPACE_ID"
+id = "6a4eac0c40744f8b8328ead83e0651c6"
 
 [[kv_namespaces]]
 binding = "PROMPT"
-id = "PASTE_PROMPT_NAMESPACE_ID"
+id = "12cec3fa0a7e49f7b69dc16c45c13440"
