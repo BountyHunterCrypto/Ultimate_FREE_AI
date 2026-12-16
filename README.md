@@ -19,3 +19,15 @@ A private chat app. The web page is in `web/` and is served by GitHub Pages. The
 5. Set WORKER_URL in web/app.js.
 6. Push once to trigger both workflows (or run Publish prompts manually).
 7. GET /debug with the X-Admin header to confirm the build hash was published.
+
+## Your one step: OpenRouter key
+
+The OpenRouter key is already saved and working, so you can skip this unless chat stops working and asks for a key again.
+
+1. On your phone, open https://openrouter.ai
+2. Tap **Sign in** (signing in with Google works).
+3. Open https://openrouter.ai/settings/keys
+4. Tap **Create Key**.
+5. Type a name, for example `Ultimate_FREE_AI`, then tap **Create**.
+6. Tap **Copy** to copy the key.
+7. Paste it into the secure box Grok Bot shows you, then tell Grok Bot **key saved**.
