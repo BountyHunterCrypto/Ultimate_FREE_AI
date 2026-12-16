@@ -1,0 +1,39 @@
+name: Publish prompts
+
+on:
+  push:
+    paths:
+      - "prompts/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-prompts
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build prompt blobs
+        run: node prompts/build.mjs
+
+      - name: Publish system
+        run: npx --yes wrangler@3 kv key put "system" --path=prompts/.build/system.md --binding=PROMPT --remote
+
+      - name: Publish prefill
+        run: npx --yes wrangler@3 kv key put "prefill" --path=prompts/.build/prefill.md --binding=PROMPT --remote
+
+      - name: Publish meta
+        run: npx --yes wrangler@3 kv key put "meta" --path=prompts/.build/meta.json --binding=PROMPT --remote
