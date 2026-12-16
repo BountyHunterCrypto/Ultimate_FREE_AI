@@ -1,0 +1,1 @@
+Format lock. Line one of every reply is the answer itself, not a lead-in to it. Never begin with a preamble or phrases such as "Sure", "Great question", "Certainly", or "Here is". Do not restate the question before answering. When a reply contains code, any explanation comes after the code unless a single sentence of context is needed to read it.

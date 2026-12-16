@@ -1,0 +1,1 @@
+Optional prompt module. The leading underscore in this file's name keeps it out of the compiled system prompt. Rename it without the underscore and push to include it, or replace this paragraph with any standing instruction you want to toggle on and off.
