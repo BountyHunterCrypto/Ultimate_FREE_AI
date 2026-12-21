@@ -1,5 +1,9 @@
-const PRIMARY_MODEL = "z-ai/glm-5.3:free";
-const FALLBACK_MODEL = "openai/gpt-4.1-mini";
+// Free OpenRouter models only (20 RPM, 50 requests/day, no credits bought). Every id must end in ":free".
+const MODELS = [
+  "z-ai/glm-5.3:free",
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "nvidia/nemotron-3.5-lightning:free",
+];
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const RATE_LIMIT = 60;
 const RATE_WINDOW_SECONDS = 3600;
@@ -46,6 +50,7 @@ async function checkRateLimit(env, ip) {
 
 async function callUpstream(env, model, messages) {
   if (!env.OPENROUTER_API_KEY) throw new Error("OPENROUTER_API_KEY is not set");
+  if (!String(model).endsWith(":free")) throw new Error(`Refusing non-free model: ${model}`);
   const res = await fetch(OPENROUTER_URL, {
     method: "POST",
     headers: {
@@ -136,16 +141,19 @@ async function handleChat(request, env, ctx) {
   if (prefill) messages.push({ role: "assistant", content: prefill });
 
   const strict = request.headers.get("x-strict") === "1";
-  let upstream;
-  try {
-    upstream = await callUpstream(env, strict ? FALLBACK_MODEL : PRIMARY_MODEL, messages);
-  } catch (firstErr) {
-    console.error("primary attempt failed", firstErr);
+  let upstream = null;
+  let lastErr = null;
+  for (const model of strict ? [...MODELS].reverse() : MODELS) {
     try {
-      upstream = await callUpstream(env, FALLBACK_MODEL, messages);
-    } catch (secondErr) {
-      return json(env, 500, { error: String(secondErr?.message || secondErr) });
+      upstream = await callUpstream(env, model, messages);
+      break;
+    } catch (err) {
+      console.error(`attempt failed on ${model}`, err);
+      lastErr = err;
     }
+  }
+  if (!upstream) {
+    return json(env, 500, { error: String(lastErr?.message || lastErr) });
   }
 
   const [toClient, toMemory] = upstream.body.tee();
