@@ -56,9 +56,18 @@ If the first choice cannot be downloaded, it falls back to `qwen3.5:9b`, `qwen3.
 python mega_ai.py                    # terminal chat
 python mega_ai.py --web              # local web chat page at http://127.0.0.1:8765
 python mega_ai.py --once "hello"     # one answer and exit
+python mega_ai.py --once "what is wrong in this screenshot?" --image shot.png
 python mega_ai.py --model qwen3.8:27b
-python mega_ai.py --list             # hardware, picked model, installed models
+python mega_ai.py --list             # hardware, picked model, installed models, embedding model
+python mega_ai.py --no-embeddings    # lexical recall only (no embedding model download)
 ```
+
+On first start Mega AI also pulls a small free embedding model (`qwen3-embedding:0.6b`, about 640 MB; fallbacks
+`embeddinggemma-2`, `nomic-embed-text`) and embeds your memory facts once (cached in `~/.mega_ai/embeddings.json`).
+That adds **semantic recall** on top of the word/Kenyon/concept matching: a question like "which gpu do I have"
+matches a fact that says "RTX 2060" even with no shared words. Use `--embed-model NAME` to pick another embedding
+model. `/index` embeds your latest Roblox game code and key docs into `~/.mega_ai/repo_index.json`; after that,
+answers automatically include the 3 most similar code/doc chunks (semantic search over your repo).
 
 Terminal commands:
 
@@ -71,6 +80,8 @@ Terminal commands:
 | `/models`, `/pull <name>`, `/model <name>` | list, download and switch models |
 | `/good` / `/bad` | rate the last answer: the memories it used are boosted or lowered for future recall |
 | `/web <url>` | fetch a web page and pin it into this chat (then ask about it) |
+| `/image <path>` | attach a png/jpg/webp image to your next message (needs a vision model such as `qwen3.5:9b`, `gemma4` or `qwen3-vl`) |
+| `/index` | embed the latest version of each Roblox game + key docs for semantic code search (answers then pull the most relevant code/docs automatically) |
 | `/learn` | pull durable facts about you out of this chat into long-term memory |
 | `/compact` | summarize the chat so far into a short recap (keeps long chats fast) |
 | `/reset`, `/save`, `/brain`, `/web`, `/help`, `/exit` | clear chat, save chat, brain stats, web page, help, quit |
@@ -100,6 +111,8 @@ Example: `python mega_ai.py --once "What should I add to steal_a_dino_egg V_11? 
 - On every message, `brain/assoc.py`-style **spreading activation** picks the 8 memories most relevant to what you asked (query words light up -> memories -> co-occurring words -> more memories) instead of dumping everything into the prompt.
 - `~/.mega_ai/system_prompt.md` caches the shared system prompt (`local_ai/SYSTEM_PROMPT.md`); `--offline` skips GitHub and uses the caches / built-in prompt.
 - **Sparse Kenyon code** (fly mushroom body): every word's character trigrams hash to a sparse k-of-n code, so a typo like "cloudflar" still recalls "Cloudflare" with no embedding model.
+- **Concept map + local embeddings**: words in the same group (gpu/graphics/rtx/vram, ship/publish/upload, …) share a concept token, and the local embedding model adds cosine similarity on top (`hybrid_recall`), so paraphrased questions still find the right memory.
+- **Vision (`/image`, `--image`)**: attach a screenshot (Roblox UI, an error, a layout) to your next message; multimodal models such as `qwen3.5:9b`, `gemma4` or `qwen3-vl` can see it. Images are sent with that one message and never stored in the chat history.
 - **Conversation heading** (fly central complex): a decaying topic vector carried across turns, so a short follow-up like "how do I ship it?" recalls the right memories from the previous topic.
 - **Dopamine-style reward** (`/good`, `/bad`): the memories that were used in the last answer are eligible; rating the answer nudges their weights up or down and every weight slowly decays back to neutral. Helpful facts rank higher over time.
 - **Sleep consolidation** (`brain/sleep.py`, weekly + `brain: sleep` comment on GitHub): like a brain replaying the day during sleep, it merges near-duplicate facts in `memory/MEMORY.md`, keeps the longer wording and newest date, trims the oldest bullets only when over the cap, and prunes reward weights for facts that were merged away or forgotten. Your own `/remember` facts live only on your PC, so they never leave it.

@@ -533,6 +533,33 @@ CODE_MIN = 0.08
 ALPHA = 0.25     # reward nudge per good/bad rating
 DECAY = 0.02     # pull weights toward 1.0 on each rating
 W_LO, W_HI = 0.25, 2.0
+# Concept map (same as brain/assoc.py): words in a group share a "~N" token, so "gpu" matches "RTX 2060 graphics card"
+# even with zero literal word overlap. Embeddings (below) go further when the embedding model is available.
+CONCEPTS = [
+    {"gpu", "graphics", "card", "vram", "nvidia", "rtx", "gtx", "radeon", "amd", "video"},
+    {"pc", "computer", "laptop", "machine", "desktop", "workstation"},
+    {"ship", "ships", "shipping", "publish", "publishes", "upload", "deploy", "release", "live", "launch"},
+    {"memory", "memories", "remember", "recall", "forget", "brain", "mind"},
+    {"free", "cost", "paid", "pay", "billing", "money", "price", "pricing", "dollar", "spend", "budget"},
+    {"roblox", "luau", "rojo", "studio", "game", "games"},
+    {"phone", "android", "mobile", "iphone", "ios"},
+    {"ai", "model", "models", "llm", "ollama", "mega"},
+    {"key", "keys", "secret", "secrets", "token", "api"},
+    {"error", "bug", "crash", "broken", "fail", "failing", "issue", "problem"},
+    {"speed", "fast", "slow", "performance", "latency", "quick", "faster"},
+    {"fix", "repair", "solve", "patch", "debug"},
+    {"friend", "friends", "party", "co-op", "multiplayer", "team"},
+    {"shop", "store", "buy", "purchase", "sell", "coins", "robux"},
+]
+_WORD_CONCEPT: dict = {}
+for _ci, _grp in enumerate(CONCEPTS):
+    for _w in _grp:
+        _WORD_CONCEPT.setdefault(_w, []).append(_ci)
+CONCEPT_WEIGHT = 0.6
+
+
+def concept_tokens(tokens) -> set:
+    return {f"~{c}" for t in tokens for c in _WORD_CONCEPT.get(t, ())}
 
 
 SMALL_MEMORY_ITEMS = 16
@@ -592,17 +619,24 @@ def recall(query: str, items: list, k: int = 6, weights: dict | None = None) -> 
     """Recall = spreading activation over words + sparse Kenyon-code similarity (typo tolerant), times reward weight."""
     if not items:
         return []
-    q = tokenize(query)
+    q_words = tokenize(query)
+    q_concepts = concept_tokens(q_words)
+    q = set(q_words) | q_concepts
     q_code = kenyon_code(query)
     if not q and not q_code:
         return []
-    item_words = [set(tokenize(it)) for it in items]
+    item_words = []
+    for it in items:
+        toks = tokenize(it)
+        item_words.append(set(toks) | concept_tokens(toks))
     word_mems: dict = {}
     for i, ws in enumerate(item_words):
         for w in ws:
             word_mems.setdefault(w, []).append(i)
-    act = {w: 1.0 for w in q}
-    for w in q:
+    act = {w: 1.0 for w in q_words}
+    for c in q_concepts:
+        act[c] = CONCEPT_WEIGHT
+    for w in q_words:
         for i in word_mems.get(w, []):
             spread = SPREAD / max(1.0, len(item_words[i]) ** 0.5)
             for w2 in item_words[i]:
@@ -625,15 +659,225 @@ def recall(query: str, items: list, k: int = 6, weights: dict | None = None) -> 
     return [(items[i], round(sc, 3)) for i, sc in ranked]
 
 
-def recall_text(query: str, memory_text: str, k: int = 6, weights: dict | None = None) -> str:
+def recall_text(query: str, memory_text: str, k: int = 6, weights: dict | None = None, qvec=None, vectors=None) -> str:
     items = load_items(memory_text)
     if not items:
         return ""
-    hits = recall(query, items, k=k, weights=weights)
+    hits = hybrid_recall(query, items, k=k, weights=weights, qvec=qvec, vectors=vectors) if (qvec and vectors) \
+        else recall(query, items, k=k, weights=weights)
     if len(items) <= SMALL_MEMORY_ITEMS and len(memory_text) <= SMALL_MEMORY_CHARS:
         ranked = [m for m, _ in hits]  # small memory fits whole: relevant first, then the rest
         return "\n".join(f"- {m}" for m in ranked + [it for it in items if it not in ranked])
     return "\n".join(f"- {m}" for m, _ in hits)
+
+
+# ----------------------------------------------------------------------------- semantic memory (local embeddings) + repo RAG
+
+EMBED_FALLBACKS = ["qwen3-embedding:0.6b", "embeddinggemma-2", "nomic-embed-text"]
+EMBED_WEIGHT = 2.0
+EMBED_COS_MIN = 0.35
+RAG_COS_MIN = 0.42
+# Qwen3-Embedding (and similar models) retrieve better when the QUERY carries a short task instruction; documents
+# and memory facts stay plain. Tested on this repo: "shop button" went from default.project.json to ShopUi/ShopButton.
+MEM_INSTRUCT = "Instruct: Given a question about the owner and their projects, retrieve the facts that answer it\nQuery: "
+RAG_INSTRUCT = "Instruct: Given a question about a Roblox game codebase, retrieve the code or docs that answer it\nQuery: "
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+IMAGE_MAX_MB = 20
+
+
+def cosine(a, b) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def embed_texts(host: str, model: str, texts: list, timeout: float = 180) -> list:
+    """Embed a list of texts with Ollama (/api/embed). Returns one vector per text."""
+    if not texts:
+        return []
+    status, data = http("POST", host + "/api/embed", {"model": model, "input": list(texts)}, timeout=timeout)
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("embeddings"), list):
+        raise RuntimeError(f"embed HTTP {status}: {str(data)[:160]}")
+    return data["embeddings"]
+
+
+def embed_batches(host: str, model: str, texts: list, batch: int = 32) -> list:
+    out = []
+    for i in range(0, len(texts), batch):
+        out.extend(embed_texts(host, model, texts[i:i + batch]))
+    return out
+
+
+def ensure_embed_model(host: str, preferred: str = ""):
+    """Find/pull a small local embedding model; None when none can be used (embeddings are optional)."""
+    wanted = preferred or os.environ.get("MEGA_EMBED_MODEL") or EMBED_FALLBACKS[0]
+    try:
+        return ensure_model(host, wanted, fallbacks=EMBED_FALLBACKS)
+    except SystemExit:
+        return None
+
+
+def embed_cache_path() -> Path:
+    return home_dir() / "embeddings.json"
+
+
+def repo_index_path() -> Path:
+    return home_dir() / "repo_index.json"
+
+
+def read_json_file(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_file(path, data) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def update_memory_embeddings(host: str, model: str, memory_text: str, cache=None) -> dict:
+    """Embed memory facts that are new, drop vectors for facts that were forgotten, save the cache."""
+    facts = load_items(memory_text)
+    cache = cache if isinstance(cache, dict) else {}
+    if cache.get("model") != model:
+        cache = {"model": model, "vectors": {}}
+    keys = {fact_key(f) for f in facts}
+    vecs = {k: v for k, v in (cache.get("vectors") or {}).items() if k in keys}
+    missing = [f for f in facts if fact_key(f) not in vecs]
+    if missing:
+        for f, v in zip(missing, embed_batches(host, model, missing)):
+            vecs[fact_key(f)] = v
+    cache = {"model": model, "vectors": vecs}
+    write_json_file(embed_cache_path(), cache)
+    return cache
+
+
+def hybrid_recall(query: str, items: list, k: int = 6, weights: dict | None = None, qvec=None, vectors=None,
+                  embed_weight: float = EMBED_WEIGHT, cos_min: float = EMBED_COS_MIN) -> list:
+    """Lexical + Kenyon + concept recall, plus embedding cosine similarity (semantic matches) when available."""
+    if not items:
+        return []
+    base = {m: s for m, s in recall(query, items, k=len(items), weights=weights)}
+    out = []
+    for it in items:
+        s = base.get(it, 0.0)
+        if qvec and vectors:
+            v = (vectors or {}).get(fact_key(it))
+            if v:
+                c = cosine(qvec, v)
+                if c >= cos_min:
+                    s += embed_weight * c
+        if s > 0:
+            out.append((it, s))
+    out.sort(key=lambda kv: (-kv[1], kv[0]))
+    return [(m, round(s, 3)) for m, s in out[: max(0, int(k))]]
+
+
+def chunk_text(text: str, max_chars: int = 1500, max_lines: int = 45) -> list:
+    chunks, cur, size = [], [], 0
+    for ln in (text or "").splitlines():
+        if cur and (size + len(ln) > max_chars or len(cur) >= max_lines):
+            chunks.append("\n".join(cur))
+            cur, size = [], 0
+        cur.append(ln)
+        size += len(ln) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    return [c for c in chunks if c.strip()]
+
+
+def repo_source_files(repo) -> list:
+    """Latest version of each game + key docs: what /index embeds for semantic code search."""
+    files, seen = [], set()
+    root = Path(repo)
+    for g in roblox_games(repo):
+        latest = g.get("latest_version")
+        if not latest:
+            continue
+        vdir = root / "Roblox_Games" / g["name"] / f"{g['name']}V_{latest}"
+        if vdir.is_dir():
+            for p in sorted(vdir.rglob("*")):
+                try:
+                    if p.is_file() and p.suffix.lower() in (".luau", ".lua", ".md", ".json", ".toml", ".txt") \
+                            and p.stat().st_size < 200_000:
+                        files.append(p)
+                except OSError:
+                    continue
+    for extra in ("HOW_IT_WORKS.md", "STATUS.md", "START_HERE.md", "docs/AI_GAME_BUILDER_GUIDE.md"):
+        p = root / extra
+        if p.is_file():
+            files.append(p)
+    out = []
+    for p in files:
+        key = str(p.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def build_repo_index(repo, host: str, model: str, log=say) -> dict:
+    """Embed the repo's latest game code + key docs into ~/.mega_ai/repo_index.json for semantic search."""
+    files = repo_source_files(repo)
+    root = Path(repo)
+    chunks = []
+    for p in files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = str(p.relative_to(root)).replace("\\", "/")
+        for ch in chunk_text(text):
+            chunks.append({"path": rel, "text": ch})
+    if not chunks:
+        return {"model": model, "files": 0, "chunks": []}
+    log(f"Embedding {len(chunks)} chunks from {len(files)} files (one time, cached)...")
+    vecs = embed_batches(host, model, [c["path"] + "\n" + c["text"] for c in chunks])
+    for c, v in zip(chunks, vecs):
+        c["vec"] = v
+    idx = {"model": model, "built": datetime.now().strftime("%Y-%m-%d %H:%M"), "files": len(files), "chunks": chunks}
+    write_json_file(repo_index_path(), idx)
+    return idx
+
+
+def repo_search(qvec, chunks: list, k: int = 3, cos_min: float = RAG_COS_MIN) -> list:
+    if not qvec or not chunks:
+        return []
+    scored = [(c, cosine(qvec, c.get("vec") or [])) for c in chunks if c.get("vec")]
+    scored = [(c, s) for c, s in scored if s >= cos_min]
+    scored.sort(key=lambda cs: -cs[1])
+    return scored[:k]
+
+
+def load_image(path: str) -> str:
+    """Read an image file and return base64 for Ollama's message 'images' field."""
+    import base64
+    p = Path(path).expanduser()
+    if p.suffix.lower() not in IMAGE_EXTS:
+        raise ValueError("image must be one of: " + ", ".join(IMAGE_EXTS))
+    if not p.is_file():
+        raise ValueError("file not found: " + str(p))
+    size = p.stat().st_size
+    if size > IMAGE_MAX_MB * 1024 * 1024:
+        raise ValueError(f"image is too large ({size // (1024 * 1024)} MB; max {IMAGE_MAX_MB} MB)")
+    return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
+def attach_images(state: dict, path: str) -> int:
+    """Attach an image to the next message. Returns the image size in bytes."""
+    p = Path(path).expanduser()
+    data = load_image(str(p))
+    state.setdefault("images", []).append(data)
+    state.setdefault("image_names", []).append(p.name)
+    return len(data) * 3 // 4
 
 
 def update_heading(heading: dict, text: str, decay: float = 0.6, keep: int = 24) -> dict:
@@ -780,9 +1024,9 @@ def remote_system_prompt(offline: bool = False) -> str:
 
 
 def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8, roblox: str = "",
-                        weights: dict | None = None) -> str:
+                        weights: dict | None = None, qvec=None, vectors=None) -> str:
     parts = [extra.strip() if (extra or "").strip() else DEFAULT_SYSTEM]
-    relevant = recall_text(user_text, memory_text, k=k, weights=weights)
+    relevant = recall_text(user_text, memory_text, k=k, weights=weights, qvec=qvec, vectors=vectors)
     if relevant:
         parts.append("What you remember about the owner and this project (most relevant first):\n" + relevant)
     if (roblox or "").strip():
@@ -790,15 +1034,34 @@ def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: in
     return "\n\n".join(parts)
 
 
-def make_system_builder(memory_state: dict, state: dict, system_extra: str = ""):
-    """One system-prompt builder shared by the terminal chat, --once and the web page."""
+def make_system_builder(memory_state: dict, state: dict, system_extra: str = "", host: str = ""):
+    """One system-prompt builder shared by the terminal chat, --once and the web page.
+
+    Uses the local embedding model when available: the query vector ranks memories semantically (hybrid recall)
+    and pulls the 3 most similar code/doc chunks from the indexed repo (RAG).
+    """
     def system_for(text: str, force_roblox: bool = False) -> str:
         with_skill = bool(force_roblox or state.get("roblox_always") or is_roblox_question(text, state.get("games")))
         rx = roblox_context(state.get("repo"), state.get("games") or [], with_skill)
         heading = state.get("heading") or []
         mem_query = text + (" " + " ".join(heading) if heading else "")  # heading keeps follow-ups on topic
+        qvec, qvec_rag = None, None
+        em = state.get("embed_model")
+        if em and host:
+            try:
+                vs = embed_texts(host, em, [MEM_INSTRUCT + mem_query, RAG_INSTRUCT + mem_query])
+                qvec, qvec_rag = vs[0], vs[1]
+            except Exception:  # noqa: BLE001 - embeddings are optional; lexical recall still works
+                qvec, qvec_rag = None, None
+        vectors = (state.get("embed_cache") or {}).get("vectors")
         prompt = build_system_prompt(mem_query, memory_state["text"], extra=system_extra, roblox=rx,
-                                     weights=state.get("weights"))
+                                     weights=state.get("weights"), qvec=qvec, vectors=vectors)
+        idx = state.get("repo_index")
+        if qvec_rag and idx and idx.get("chunks") and idx.get("model") == em:
+            top = repo_search(qvec_rag, idx["chunks"], k=3)
+            if top:
+                prompt += ("\n\nRelevant code and docs from the owner's repo (semantic search, most similar first):\n"
+                           + "\n\n".join(f"=== {c['path']} (similarity {s:.2f}) ===\n{c['text'][:1400]}" for c, s in top))
         if state.get("pinned"):
             prompt += "\n\nFiles the owner pinned for this chat:\n" + state["pinned"][-12000:]
         return prompt
@@ -974,15 +1237,17 @@ Commands:
   /model <name>         switch to another model for this chat
   /reset                forget the current conversation (memory is kept)
   /save                 save this conversation to a text file
-  /brain                show brain / memory stats
+  /brain                show brain / memory / embeddings stats
   /good                 the last answer was good: boost the memories it used (dopamine-style reward)
   /bad                  the last answer was bad: lower the memories it used
+  /image <path>         attach an image (png/jpg/webp) to your next message (needs a vision model: qwen3.5:9b, gemma4, qwen3-vl)
   /web                  open the web chat page (in the background)
   /web <url>            fetch a web page and pin it into this chat (then ask about it)
   /learn                pull durable facts about you out of this chat into long-term memory
   /compact              summarize the chat so far into a short recap (keeps long chats fast)
   /exit                 quit
 Roblox tools (auto-detected when a roblox-ai-starter repo is on this PC; /repo <path> to point at it):
+  /index                embed the latest game code + docs for semantic search (answers pull the most relevant code)
   /games                list your Roblox games (latest/live version, play link)
   /game <name>          one game: versions, links, newest VERSION_NOTES.md
   /roblox on|off        always include the Roblox/Luau skill pack (default: only when the question is Roblox)
@@ -1011,9 +1276,22 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
     state.setdefault("heading", [])
     state.setdefault("weights", load_weights())
     state.setdefault("last_used", [])
+    state.setdefault("embed_model", None)
+    state.setdefault("embed_cache", {})
+    state.setdefault("repo_index", {})
+    state.setdefault("images", [])
+    state.setdefault("image_names", [])
     if state.get("repo") and not state.get("games"):
         state["games"] = roblox_games(state["repo"])
-    system_for = make_system_builder(memory_state, state, system_extra)
+    system_for = make_system_builder(memory_state, state, system_extra, host=host)
+
+    def refresh_embeddings() -> None:
+        em = state.get("embed_model")
+        if em:
+            try:
+                state["embed_cache"] = update_memory_embeddings(host, em, memory_state["text"], state.get("embed_cache"))
+            except Exception:  # noqa: BLE001 - embeddings are optional
+                pass
 
     def finish() -> None:
         if len(history) >= 2:  # auto-save the conversation, so nothing is lost
@@ -1047,15 +1325,43 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             fact = line[len("/remember "):].strip()
             append_memory_file(home_dir() / "memory.md", fact)
             memory_state["text"] = load_memory(offline=offline)
+            refresh_embeddings()
             say("Saved to memory: " + fact)
             continue
         if line.startswith("/forget "):
             removed = remove_memory_file(home_dir() / "memory.md", line[len("/forget "):].strip())
             if removed:
                 memory_state["text"] = load_memory(offline=offline)
+                refresh_embeddings()
                 say(f"Forgot {len(removed)} fact(s):\n" + "\n".join(removed[:10]))
             else:
                 say("No local memory fact matched. (Shared facts from GitHub are read-only here.)")
+            continue
+        if line.startswith("/image "):
+            path = line[len("/image "):].strip().strip('"')
+            try:
+                size = attach_images(state, path)
+                say(f"Attached {Path(path).name} ({max(1, size // 1024)} KB). Ask your question about it now. "
+                    "Needs a vision model (qwen3.5:9b, gemma4, qwen3-vl); text-only models will refuse.")
+            except Exception as e:  # noqa: BLE001
+                say("Could not attach image: " + str(e))
+            continue
+        if line == "/index":
+            repo, em = state.get("repo"), state.get("embed_model")
+            if not repo:
+                say("No Roblox repo found (/repo <path>).")
+                continue
+            if not em:
+                say("Embeddings are off (--no-embeddings) or the embedding model could not be loaded.")
+                continue
+            try:
+                say("Indexing the latest version of each game + key docs (semantic search)...")
+                idx = build_repo_index(repo, host, em, log=say)
+                state["repo_index"] = idx
+                say(f"Indexed {idx.get('files', 0)} files, {len(idx.get('chunks') or [])} chunks. "
+                    "Relevant code/docs are now added to answers automatically.")
+            except Exception as e:  # noqa: BLE001
+                say("Index failed: " + str(e)[:200])
             continue
         if line.startswith("/recall "):
             query = line[len("/recall "):].strip()
@@ -1089,8 +1395,13 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             words = set()
             for it in items:
                 words.update(tokenize(it))
+            vecs = (state.get("embed_cache") or {}).get("vectors") or {}
+            idx = state.get("repo_index") or {}
             say(f"Brain: {len(items)} memories, {len(words)} linked words, spreading activation {SPREAD}, "
-                f"Kenyon code {KENYON_K}-of-{KENYON_DIM}, {len(state.get('weights') or {})} reward-weighted facts.")
+                f"Kenyon code {KENYON_K}-of-{KENYON_DIM}, {len(state.get('weights') or {})} reward-weighted facts, "
+                f"embeddings: {state.get('embed_model') or 'off'}"
+                + (f" ({len(vecs)} memories embedded)" if vecs else "")
+                + (f", repo index: {len(idx.get('chunks') or [])} chunks" if idx.get("chunks") else ""))
             continue
         if line in ("/good", "/bad"):
             used = state.get("last_used") or []
@@ -1209,6 +1520,7 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             for f in facts:
                 append_memory_file(home_dir() / "memory.md", f)
             memory_state["text"] = load_memory(offline=offline)
+            refresh_embeddings()
             say(f"Learned {len(facts)} fact(s) and saved them to memory:")
             for f in facts:
                 say("  - " + f)
@@ -1235,8 +1547,11 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
         state["heading"] = update_heading(state.get("heading") or {}, line)
         mem_query = line + " " + " ".join(state["heading"])
         state["last_used"] = [m for m, _ in recall(mem_query, load_items(memory_state["text"]), k=8, weights=state.get("weights"))]
-        messages = [{"role": "system", "content": system_for(line, force_roblox=force_roblox)}] + history + \
-                   [{"role": "user", "content": line}]
+        user_msg = {"role": "user", "content": line}
+        if state.get("images"):  # attached with /image: sent with this message only, never stored in history
+            user_msg["images"] = list(state["images"])
+            state["images"], state["image_names"] = [], []
+        messages = [{"role": "system", "content": system_for(line, force_roblox=force_roblox)}] + history + [user_msg]
         say("mega> ", end="")
         reply = ""
         try:
@@ -1269,6 +1584,9 @@ def main(argv=None) -> int:
     ap.add_argument("--num-ctx", type=int, default=8192)
     ap.add_argument("--repo", default="", help="roblox-ai-starter folder for the Roblox game tools (default: auto-detect)")
     ap.add_argument("--roblox", action="store_true", help="always include the Roblox/Luau skill pack")
+    ap.add_argument("--embed-model", default="", help="Ollama embedding model for semantic memory (default qwen3-embedding:0.6b)")
+    ap.add_argument("--no-embeddings", action="store_true", help="disable local embeddings (lexical recall only)")
+    ap.add_argument("--image", action="append", default=[], help="attach an image to --once (repeatable)")
     a = ap.parse_args(argv)
     host = normalize_host(a.host)
     options = {"temperature": a.temperature, "num_ctx": a.num_ctx}
@@ -1281,6 +1599,7 @@ def main(argv=None) -> int:
     if a.list:
         say(f"Machine: RAM {ram:.1f} GB, {gpu_name or 'no NVIDIA GPU'} {vram:.1f} GB, {platform.system()} {platform.machine()}")
         say(f"Picked model: {picked}")
+        say(f"Embedding model: {a.embed_model or os.environ.get('MEGA_EMBED_MODEL') or EMBED_FALLBACKS[0]}")
         ollama = find_ollama()
         say(f"Ollama: {ollama or 'not installed'}")
         if server_up(host):
@@ -1304,13 +1623,40 @@ def main(argv=None) -> int:
     if repo and not (repo / "Roblox_Games").is_dir():
         repo = None
     state = {"repo": repo, "games": roblox_games(repo) if repo else [], "roblox_always": bool(a.roblox), "pinned": "",
-             "heading": [], "weights": load_weights(), "last_used": []}
-    system_for = make_system_builder(memory_state, state, system_extra)
+             "heading": [], "weights": load_weights(), "last_used": [], "embed_model": None, "embed_cache": {},
+             "repo_index": {}, "images": [], "image_names": []}
+    if not a.no_embeddings:
+        try:
+            state["embed_model"] = ensure_embed_model(host, a.embed_model)
+        except Exception as e:  # noqa: BLE001
+            say(" Embedding model unavailable (" + str(e)[:100] + "); lexical recall only.")
+    if state["embed_model"]:
+        try:
+            state["embed_cache"] = update_memory_embeddings(host, state["embed_model"], memory_state["text"],
+                                                            read_json_file(embed_cache_path(), {}))
+            idx = read_json_file(repo_index_path(), {})
+            if isinstance(idx, dict) and idx.get("model") == state["embed_model"]:
+                state["repo_index"] = idx
+            nvec = len((state["embed_cache"] or {}).get("vectors") or {})
+            say(f" Embeddings: {state['embed_model']} ({nvec} memories"
+                + (f", repo index {len(state['repo_index'].get('chunks') or [])} chunks" if state["repo_index"] else "")
+                + "; /index builds or refreshes the repo index)")
+        except Exception as e:  # noqa: BLE001
+            say(" Embeddings skipped (" + str(e)[:100] + "); lexical recall only.")
+            state["embed_model"] = None
+    system_for = make_system_builder(memory_state, state, system_extra, host=host)
     if repo:
         say(f" Roblox repo: {repo} ({len(state['games'])} games; /games to list, /roblox on to force the Luau skill pack)")
 
     if a.once:
-        msgs = [{"role": "system", "content": system_for(a.once)}, {"role": "user", "content": a.once}]
+        user_msg = {"role": "user", "content": a.once}
+        if a.image:
+            try:
+                user_msg["images"] = [load_image(p) for p in a.image]
+            except Exception as e:  # noqa: BLE001
+                say("[error] " + str(e))
+                return 1
+        msgs = [{"role": "system", "content": system_for(a.once)}, user_msg]
         try:
             say(chat_once(host, model, msgs, options))
         except Exception as e:  # noqa: BLE001
