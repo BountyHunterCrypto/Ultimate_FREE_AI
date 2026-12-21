@@ -1,0 +1,13 @@
+# Long-term memory (what your AI knows about you and this project)
+
+One fact per line, newest at the bottom. The AI helper, the local Mega AI and the brain modules all read this file.
+To add a fact: comment `remember: <fact>` on any issue (or `ai: remember <fact>`), or type `/remember <fact>` in the
+local Mega AI.
+
+- 2026-12-20: Owner is BountyHunterCrypto on GitHub (private repo roblox-ai-starter, public Ultimate_FREE_AI chat app). Uses an Android phone as the main device; prefers short, plain answers.
+- 2026-12-20: Everything must stay $0: only documented free tiers that hard-stop at the limit (no card, no billing), or models running locally. Never suggest a paid API.
+- 2026-12-20: The factory builds Roblox games by itself on GitHub Actions (auto_queue, at most 1 full-auto build a day). auto_live stays false, so nothing goes public or to Roblox until the owner taps SHIP or GO PUBLIC.
+- 2026-12-20: Free AI pool that actually works (live-tested): Gemini (5 keys), Groq, Z.ai (glm-4.5-flash first) and OpenRouter :free models. Mistral, SambaNova, Cloudflare Workers AI and Pollinations are excluded (402/403/400, not free).
+- 2026-12-20: The Cloudflare account is on the Workers Free plan (confirmed by the owner). It hosts the scheduler Worker, the key-proxy Worker and the Ultimate_FREE_AI chat proxy.
+- 2026-12-20: The owner's PC is Windows with 32 GB RAM and an i9-12900K, with Ollama installed. The local Mega AI should pick the strongest free model that fits the machine.
+- 2026-12-20: The owner wants a fully free, GitHub-hosted AI that remembers things and runs by itself; the fly-brain connectome simulation is a separate experiment, not part of the language model.

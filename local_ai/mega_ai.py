@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+"""MEGA AI - your own fully free AI that runs on your computer (Windows, macOS, Linux).
+
+One file does everything:
+  * finds Ollama (the free local model runner) and installs it if it is missing
+  * picks the strongest free open model that fits your RAM / graphics card (or uses --model)
+  * downloads the model once (Ollama caches it), starts the local server if it is not running
+  * gives the model a brain: a system prompt plus long-term memory with spreading-activation recall
+  * terminal chat with commands, or a local web chat page (--web)
+No API keys, no accounts, no cloud, no cost. Standard library only (Python 3.9+).
+
+  python mega_ai.py                  # install/check, pick model, chat in the terminal
+  python mega_ai.py --web            # same, plus a local web chat page in your browser
+  python mega_ai.py --once "hello"   # one answer, then exit
+  python mega_ai.py --model NAME     # force any Ollama model name
+  python mega_ai.py --list           # show this PC's hardware, the picked model and installed models
+
+Terminal commands: /help /remember <fact> /memory /recall <query> /models /pull <name> /model <name>
+                   /reset /save /brain /web /exit
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "1.0"
+PUBLIC_BASE = "https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main"
+DEFAULT_HOST = "http://127.0.0.1:11434"
+MEMORY_CAP = 9000
+MEMORY_HEADER = (
+    "# Mega AI long-term memory\n\n"
+    "One fact per line. Type /remember <fact> in Mega AI to add one.\n"
+)
+DEFAULT_SYSTEM = (
+    "You are Mega AI, the owner's own free AI running on their computer. You are direct, accurate, practical and "
+    "friendly. Answer first, then the details. Use short paragraphs and lists only when they help. When you are not "
+    "sure, say so in a few words and still give your best answer. Never invent facts about the owner; the memories "
+    "below are what you know. Everything you suggest should be free or already owned by the owner unless they say "
+    "otherwise. You may write code, explain things step by step, and help with any project."
+)
+MODEL_FALLBACKS = ["qwen3.5:9b", "qwen3.5:4b", "llama3.1:8b", "llama3.2:3b"]
+
+# ----------------------------------------------------------------------------- small helpers
+
+
+def say(*args) -> None:
+    print(*args, flush=True)
+
+
+def home_dir() -> Path:
+    override = os.environ.get("MEGA_AI_HOME")
+    return Path(override) if override else Path.home() / ".mega_ai"
+
+
+def normalize_host(host: str) -> str:
+    host = (host or DEFAULT_HOST).strip().rstrip("/")
+    if not host.startswith(("http://", "https://")):
+        host = "http://" + host
+    return host
+
+
+def http(method: str, url: str, body=None, timeout: float = 120):
+    """(status, parsed json or text). Never raises for HTTP errors."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", "User-Agent": "mega-ai/" + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                return r.status, json.loads(raw)
+            except ValueError:
+                return r.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, raw
+
+
+def download(url: str, dest: str, timeout: float = 120) -> bool:
+    try:
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "mega-ai/" + VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(dest + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.replace(dest + ".part", dest)
+        return True
+    except Exception:
+        return False
+
+
+def fetch_text(url: str, timeout: float = 6) -> str:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "mega-ai/" + VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+# ----------------------------------------------------------------------------- hardware + model choice
+
+
+def total_ram_gb() -> float:
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(st)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return st.ullTotalPhys / 1024 ** 3
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout.strip()
+            return int(out) / 1024 ** 3 if out.isdigit() else 0.0
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024 ** 2
+    except Exception:
+        pass
+    return 0.0
+
+
+def gpu_info() -> tuple:
+    """(name, usable vram GB). NVIDIA via nvidia-smi; Apple Silicon uses unified memory."""
+    try:
+        exe = shutil.which("nvidia-smi")
+        if exe:
+            out = subprocess.run([exe, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=8).stdout
+            best_name, best_mb = "", 0.0
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2:
+                    try:
+                        mb = float(parts[1])
+                    except ValueError:
+                        continue
+                    if mb > best_mb:
+                        best_name, best_mb = parts[0], mb
+            if best_mb > 0:
+                return best_name, best_mb / 1024.0
+    except Exception:
+        pass
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return "Apple Silicon (unified memory)", total_ram_gb() * 0.75
+    return "", 0.0
+
+
+def pick_model(ram_gb: float, vram_gb: float, apple: bool = False) -> str:
+    """The strongest free open model that fits this machine (Ollama library names, Dec 2026)."""
+    if vram_gb >= 80 or ram_gb >= 128:
+        return "gpt-120b"
+    if vram_gb >= 40 or ram_gb >= 96:
+        return "qwen4:35b-a3b"
+    if vram_gb >= 22 or (apple and ram_gb >= 32) or ram_gb >= 48:
+        return "qwen3.8:27b"
+    if vram_gb >= 18:
+        return "gpt-oss:20b"
+    if vram_gb >= 10:
+        return "gemma4:12b"
+    if vram_gb >= 5 or ram_gb >= 16:
+        return "qwen3.5:9b"
+    if vram_gb >= 3.5 or ram_gb >= 8:
+        return "qwen3.5:4b"
+    return "qwen3.5:2b"
+
+
+# ----------------------------------------------------------------------------- Ollama lifecycle
+
+
+def find_ollama():
+    p = shutil.which("ollama")
+    if p:
+        return p
+    if sys.platform.startswith("win"):
+        cands = [os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+                 r"C:\Program Files\Ollama\ollama.exe"]
+    elif sys.platform == "darwin":
+        cands = ["/Applications/Ollama.app/Contents/Resources/ollama", "/usr/local/bin/ollama",
+                 os.path.expanduser("~/.local/bin/ollama")]
+    else:
+        cands = ["/usr/local/bin/ollama", "/usr/bin/ollama", os.path.expanduser("~/.local/bin/ollama")]
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _run(cmd) -> None:
+    say("  $ " + (cmd if isinstance(cmd, str) else " ".join(cmd)))
+    subprocess.run(cmd, shell=isinstance(cmd, str), check=True)
+
+
+def install_ollama():
+    say("Ollama is not installed. Installing it now (free, official installer)...")
+    if sys.platform.startswith("win"):
+        if shutil.which("winget"):
+            _run(["winget", "install", "-e", "--id", "Ollama.Ollama", "--accept-package-agreements",
+                  "--accept-source-agreements"])
+        else:
+            dest = os.path.join(tempfile.gettempdir(), "OllamaSetup.exe")
+            if not download("https://ollama.com/download/OllamaSetup.exe", dest, timeout=300):
+                raise SystemExit("Could not download Ollama. Install it from https://ollama.com/download and run again.")
+            say("  Opening the official Ollama installer. Finish it, then run Mega AI again.")
+            os.startfile(dest)  # type: ignore[attr-defined]
+            raise SystemExit(0)
+    elif sys.platform == "darwin":
+        if shutil.which("brew"):
+            _run(["brew", "install", "ollama"])
+        else:
+            dest = os.path.join(tempfile.gettempdir(), "Ollama-darwin.zip")
+            if not download("https://ollama.com/download/Ollama-darwin.zip", dest, timeout=600):
+                raise SystemExit("Could not download Ollama. Install it from https://ollama.com/download and run again.")
+            _run(["unzip", "-o", "-q", dest, "-d", "/Applications"])
+    else:
+        _run("curl -fsSL https://ollama.com/install.sh | sh")
+    p = find_ollama()
+    if not p:
+        raise SystemExit("Ollama was installed but was not found. Open a new terminal and run Mega AI again.")
+    return p
+
+
+def server_up(host: str) -> bool:
+    try:
+        status, _ = http("GET", host + "/api/tags", timeout=3)
+        return status == 200
+    except Exception:
+        return False
+
+
+def ensure_server(host: str, ollama=None) -> None:
+    if server_up(host):
+        return
+    if not ollama:
+        raise SystemExit(f"Ollama is not running at {host} and the ollama program was not found.")
+    hd = home_dir()
+    hd.mkdir(parents=True, exist_ok=True)
+    log = open(hd / "ollama.log", "ab")
+    kwargs = {"stdout": log, "stderr": subprocess.STDOUT}
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([ollama, "serve"], **kwargs)
+    for _ in range(80):
+        time.sleep(0.5)
+        if server_up(host):
+            return
+    raise SystemExit("Ollama server did not start. See " + str(hd / "ollama.log"))
+
+
+def installed_models(host: str) -> list:
+    status, data = http("GET", host + "/api/tags", timeout=10)
+    if status != 200 or not isinstance(data, dict):
+        return []
+    return [m.get("name", "") for m in data.get("models", []) if isinstance(m, dict)]
+
+
+def pull_model(host: str, name: str) -> None:
+    say(f"Downloading model {name} (one time only; Ollama caches it)...")
+    req = urllib.request.Request(host + "/api/pull", method="POST",
+                                 data=json.dumps({"name": name, "stream": True}).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "User-Agent": "mega-ai/" + VERSION})
+    last = -1
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("error"):
+                    raise RuntimeError(str(msg["error"])[:200])
+                total, done = msg.get("total"), msg.get("completed")
+                if total and done is not None:
+                    pct = int(done * 100 / total)
+                    if pct >= last + 10:
+                        last = pct
+                        say(f"  {msg.get('status', 'downloading')}: {pct}%")
+                elif msg.get("status") and msg["status"] != "pulling manifest":
+                    say("  " + str(msg["status"]))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:160]}")
+
+
+def ensure_model(host: str, wanted: str, fallbacks=None) -> str:
+    have = installed_models(host)
+    if wanted in have:
+        return wanted
+    errors = []
+    for name in [wanted] + [f for f in (fallbacks if fallbacks is not None else MODEL_FALLBACKS) if f != wanted]:
+        if name in installed_models(host):
+            say(f"Using the already-installed model {name}.")
+            return name
+        try:
+            pull_model(host, name)
+            if name in installed_models(host):
+                return name
+            errors.append(f"{name}: not listed after download")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {e}")
+            say(f"Could not get {name} ({e}). Trying the next choice...")
+    raise SystemExit("No model could be downloaded. Check your internet connection. Last errors: " + "; ".join(errors[-3:]))
+
+
+# ----------------------------------------------------------------------------- chat
+
+
+def chat_stream(host: str, model: str, messages: list, options=None):
+    """Yield reply text pieces as Ollama generates them."""
+    body = {"model": model, "messages": messages, "stream": True}
+    if options:
+        body["options"] = options
+    req = urllib.request.Request(host + "/api/chat", method="POST", data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "User-Agent": "mega-ai/" + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("error"):
+                    raise RuntimeError(str(msg["error"])[:300])
+                piece = (msg.get("message") or {}).get("content") or ""
+                if piece:
+                    yield piece
+                if msg.get("done"):
+                    break
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Ollama HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}")
+
+
+def chat_once(host: str, model: str, messages: list, options=None) -> str:
+    body = {"model": model, "messages": messages, "stream": False}
+    if options:
+        body["options"] = options
+    status, data = http("POST", host + "/api/chat", body, timeout=900)
+    if status != 200 or not isinstance(data, dict):
+        raise RuntimeError(f"Ollama HTTP {status}: {str(data)[:200]}")
+    return (data.get("message") or {}).get("content") or ""
+
+
+# ----------------------------------------------------------------------------- brain: memory + spreading-activation recall
+
+STOP = set(
+    "a an the and or of to in on for with is are was were be been being it its this that these those as at by from "
+    "you your yours i my me mine we our ours he she they them their do does did done can could should would will "
+    "not no yes if then so than too very just about into over under again more most some any all each every have has "
+    "had having there here what which who whom when where why how".split()
+)
+SPREAD = 0.35
+
+
+def tokenize(text: str) -> list:
+    return [w for w in re.findall(r"[a-z0-9_]+", (text or "").lower())
+            if len(w) > 2 and w not in STOP and not w.isdigit()]
+
+
+def load_items(text: str) -> list:
+    items = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s[:2] in ("- ", "* ") and len(s) > 3:
+            items.append(s[2:].strip())
+    return items
+
+
+def recall(query: str, items: list, k: int = 6) -> list:
+    """Spreading-activation recall: query words light up -> memories -> co-occurring words -> memories."""
+    q = tokenize(query)
+    if not q or not items:
+        return []
+    item_words = [set(tokenize(it)) for it in items]
+    word_mems: dict = {}
+    for i, ws in enumerate(item_words):
+        for w in ws:
+            word_mems.setdefault(w, []).append(i)
+    act = {w: 1.0 for w in q}
+    for w in q:
+        for i in word_mems.get(w, []):
+            spread = SPREAD / max(1.0, len(item_words[i]) ** 0.5)
+            for w2 in item_words[i]:
+                if w2 not in act:
+                    act[w2] = spread
+    scores = {}
+    for i, ws in enumerate(item_words):
+        s = sum(act.get(w, 0.0) for w in ws)
+        if s > 0:
+            scores[i] = s * (1.0 + 0.02 * (i / max(1, len(items) - 1 or 1)))
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[: max(0, int(k))]
+    return [(items[i], round(sc, 3)) for i, sc in ranked]
+
+
+def recall_text(query: str, memory_text: str, k: int = 6) -> str:
+    hits = recall(query, load_items(memory_text), k=k)
+    return "\n".join(f"- {m}" for m, _ in hits)
+
+
+def append_memory_file(path, fact: str, now: datetime | None = None, cap: int = MEMORY_CAP) -> str:
+    fact = re.sub(r"\s+", " ", (fact or "").strip())[:500]
+    if not fact:
+        return ""
+    now = now or datetime.now(timezone.utc)
+    bullet = f"- {now.strftime('%Y-%m-%d')}: {fact}"
+    path = Path(path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = MEMORY_HEADER.splitlines()
+    for ln in lines:
+        m = re.match(r"^\s*[-*]\s+\d{4}-\d{2}-\d{2}:\s*(.*)$", ln)
+        if m and m.group(1).strip().lower() == fact.lower():
+            return ln.strip()
+    bullets = [ln for ln in lines if ln.strip()[:2] in ("- ", "* ")] + [bullet]
+    header = [ln for ln in lines if ln.strip()[:2] not in ("- ", "* ")]
+    while len("\n".join(header + bullets)) > cap and len(bullets) > 1:
+        bullets.pop(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("\n".join(header + bullets).rstrip("\n") + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return bullet
+
+
+def load_memory(offline: bool = False) -> str:
+    """Shared repo memory (fetched and cached) + this computer's own memory file, merged without duplicates."""
+    hd = home_dir()
+    hd.mkdir(parents=True, exist_ok=True)
+    cache = hd / "shared_memory.md"
+    if not offline:
+        remote = fetch_text(PUBLIC_BASE + "/memory/MEMORY.md")
+        if remote.strip():
+            try:
+                cache.write_text(remote, encoding="utf-8")
+            except OSError:
+                pass
+    remote_text = cache.read_text(encoding="utf-8") if cache.exists() else ""
+    local_path = hd / "memory.md"
+    local_text = local_path.read_text(encoding="utf-8") if local_path.exists() else ""
+    seen, bullets = set(), []
+    for text in (remote_text, local_text):
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s[:2] in ("- ", "* "):
+                key = re.sub(r"^\d{4}-\d{2}-\d{2}:\s*", "", s[2:].strip()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    bullets.append(s)
+    return "\n".join(bullets)
+
+
+def remote_system_prompt(offline: bool = False) -> str:
+    hd = home_dir()
+    hd.mkdir(parents=True, exist_ok=True)
+    cache = hd / "system_prompt.md"
+    if not offline:
+        text = fetch_text(PUBLIC_BASE + "/local_ai/SYSTEM_PROMPT.md")
+        if text.strip():
+            try:
+                cache.write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+    if cache.exists():
+        try:
+            return cache.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8) -> str:
+    parts = [extra.strip() if (extra or "").strip() else DEFAULT_SYSTEM]
+    relevant = recall_text(user_text, memory_text, k=k)
+    if relevant:
+        parts.append("What you remember about the owner and this project (most relevant first):\n" + relevant)
+    return "\n\n".join(parts)
+
+
+# ----------------------------------------------------------------------------- local web chat page
+
+WEB_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mega AI</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:#0e1116;color:#e6e6e6;display:flex;flex-direction:column;height:100vh}
+header{padding:12px 16px;border-bottom:1px solid #232a35;display:flex;justify-content:space-between;align-items:center;gap:10px}
+header b{font-size:17px}
+#model{font-size:12px;color:#8b98a9}
+#log{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:820px;padding:10px 14px;border-radius:12px;white-space:pre-wrap;word-wrap:break-word}
+.user{align-self:flex-end;background:#1d4ed8;color:#fff}
+.bot{align-self:flex-start;background:#1a212c;border:1px solid #263140}
+.err{align-self:flex-start;background:#3b1218;border:1px solid #6b1c28;color:#ffb4bd}
+form{display:flex;gap:8px;padding:12px;border-top:1px solid #232a35}
+textarea{flex:1;resize:none;background:#141a22;color:#e6e6e6;border:1px solid #2a3442;border-radius:10px;padding:10px;font:inherit;min-height:46px;max-height:180px}
+button{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:0 18px;font:inherit;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+small{color:#8b98a9}
+</style></head><body>
+<header><b>Mega AI</b><span id="model">loading...</span></header>
+<div id="log"><div class="msg bot">Hi. I run on your computer, for free, with no internet needed. Ask me anything.</div></div>
+<form id="f"><textarea id="q" rows="1" placeholder="Message Mega AI" autofocus></textarea><button id="send">Send</button></form>
+<small style="padding:0 14px 10px">Memory: type /remember &lt;fact&gt; at the start of a message to teach me something about you.</small>
+<script>
+const log=document.getElementById('log'),q=document.getElementById('q'),send=document.getElementById('send'),f=document.getElementById('f');
+let history=[],busy=false;
+fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('model').textContent=d.model});
+function add(cls,text){const d=document.createElement('div');d.className='msg '+cls;d.textContent=text;log.appendChild(d);log.scrollTop=log.scrollHeight;return d}
+q.addEventListener('input',()=>{q.style.height='auto';q.style.height=Math.min(q.scrollHeight,180)+'px'});
+q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();f.requestSubmit()}});
+f.addEventListener('submit',async e=>{
+  e.preventDefault();const text=q.value.trim();if(!text||busy)return;busy=true;send.disabled=true;q.value='';q.style.height='auto';
+  add('user',text);const box=add('bot','...');
+  try{
+    const r=await fetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:history.concat([{role:'user',content:text}])})});
+    const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    box.textContent=d.reply;history.push({role:'user',content:text},{role:'assistant',content:d.reply});history=history.slice(-24);
+  }catch(err){box.className='msg err';box.textContent='Error: '+err.message}
+  busy=false;send.disabled=false;q.focus();log.scrollTop=log.scrollHeight;
+});
+</script></body></html>"""
+
+
+def make_web_server(host: str, model: str, system_builder, port: int = 8765, options=None):
+    """Build (not start) the local web chat server. Returns (httpd, actual_port)."""
+    state = {"model": model}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body, ctype):
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                self._send(200, WEB_HTML, "text/html; charset=utf-8")
+            elif self.path == "/api/status":
+                self._send(200, json.dumps({"model": state["model"]}), "application/json")
+            else:
+                self._send(404, "not found", "text/plain")
+
+        def do_POST(self):
+            if self.path != "/api/chat":
+                self._send(404, "not found", "text/plain")
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                history = [{"role": m["role"], "content": str(m["content"])}
+                           for m in body.get("messages", []) if isinstance(m, dict)
+                           and m.get("role") in ("user", "assistant") and m.get("content")][-24:]
+                last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+                msgs = [{"role": "system", "content": system_builder(last_user)}] + history
+                reply = chat_once(host, state["model"], msgs, options)
+                self._send(200, json.dumps({"reply": reply}), "application/json")
+            except Exception as e:  # noqa: BLE001
+                self._send(500, json.dumps({"error": str(e)[:300]}), "application/json")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
+    return httpd, httpd.server_address[1]
+
+
+def serve_web(host: str, model: str, system_builder, port: int = 8765, open_browser: bool = True, options=None) -> None:
+    httpd, actual = make_web_server(host, model, system_builder, port, options)
+    url = f"http://127.0.0.1:{actual}/"
+    say(f"\nMega AI web chat is running at {url}  (Ctrl+C to stop)")
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        say("\nStopped.")
+    finally:
+        httpd.server_close()
+
+
+# ----------------------------------------------------------------------------- terminal chat
+
+
+HELP = """Commands:
+  /help                 show this help
+  /remember <fact>      save a fact to your long-term memory (used in every future chat)
+  /memory               show your long-term memory
+  /recall <query>       show which memories the brain picks for a question
+  /models               list installed models
+  /pull <name>          download another model (for example qwen3.8:27b)
+  /model <name>         switch to another model for this chat
+  /reset                forget the current conversation (memory is kept)
+  /save                 save this conversation to a text file
+  /brain                show brain / memory stats
+  /web                  open the web chat page (in the background)
+  /exit                 quit"""
+
+
+def _banner(model: str, ram: float, vram: float, gpu_name: str, host: str) -> None:
+    say("=" * 68)
+    say(f" MEGA AI {VERSION} - free, private, runs on your computer")
+    say(f" Model: {model}")
+    hw = f" RAM {ram:.0f} GB"
+    if vram > 0:
+        hw += f" | {gpu_name or 'GPU'} {vram:.0f} GB"
+    say(f" Machine:{hw}")
+    say(f" Server: {host}")
+    say("=" * 68)
+
+
+def repl(host: str, model: str, memory_state: dict, options=None, offline: bool = False, system_extra: str = "",
+         web_port: int = 8765) -> None:
+    history: list = []
+
+    def system_for(text: str) -> str:
+        return build_system_prompt(text, memory_state["text"], extra=system_extra)
+
+    say("Type your message and press Enter. /help shows the commands, /exit quits.\n")
+    while True:
+        try:
+            line = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            say("\nBye.")
+            return
+        if not line:
+            continue
+        if line in ("/exit", "/quit", "exit", "quit"):
+            say("Bye.")
+            return
+        if line == "/help":
+            say(HELP)
+            continue
+        if line == "/memory":
+            say(memory_state["text"] or "(memory is empty)")
+            continue
+        if line.startswith("/remember "):
+            fact = line[len("/remember "):].strip()
+            append_memory_file(home_dir() / "memory.md", fact)
+            memory_state["text"] = load_memory(offline=offline)
+            say("Saved to memory: " + fact)
+            continue
+        if line.startswith("/recall "):
+            query = line[len("/recall "):].strip()
+            say(recall_text(query, memory_state["text"], k=8) or "(nothing relevant in memory)")
+            continue
+        if line == "/models":
+            say("\n".join("  " + m for m in installed_models(host)) or "(none installed)")
+            continue
+        if line.startswith("/pull "):
+            try:
+                pull_model(host, line[len("/pull "):].strip())
+            except Exception as e:  # noqa: BLE001
+                say("Could not pull that model: " + str(e))
+            continue
+        if line.startswith("/model "):
+            name = line[len("/model "):].strip()
+            try:
+                model = ensure_model(host, name)
+                say("Now using " + model)
+            except SystemExit as e:
+                say(str(e))
+            continue
+        if line == "/reset":
+            history = []
+            say("Conversation cleared. Memory is kept.")
+            continue
+        if line == "/brain":
+            items = load_items(memory_state["text"])
+            words = set()
+            for it in items:
+                words.update(tokenize(it))
+            say(f"Brain: {len(items)} memories, {len(words)} linked words, spreading activation {SPREAD}.")
+            continue
+        if line == "/web":
+            builder = lambda text: build_system_prompt(text, memory_state["text"], extra=system_extra)  # noqa: E731
+            httpd, actual = make_web_server(host, model, builder, web_port, options)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            say(f"Web chat: http://127.0.0.1:{actual}/")
+            continue
+        if line == "/save":
+            d = home_dir() / "chats"
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / ("chat-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".md")
+            path.write_text("\n\n".join(f"**{m['role']}**: {m['content']}" for m in history), encoding="utf-8")
+            say("Saved to " + str(path))
+            continue
+        if line.startswith("/"):
+            say("Unknown command. /help shows the commands.")
+            continue
+        messages = [{"role": "system", "content": system_for(line)}] + history + [{"role": "user", "content": line}]
+        say("mega> ", end="")
+        reply = ""
+        try:
+            for piece in chat_stream(host, model, messages, options):
+                say(piece, end="")
+                reply += piece
+            say("\n")
+        except Exception as e:  # noqa: BLE001
+            say("\n[error] " + str(e))
+            continue
+        if reply.strip():
+            history = (history + [{"role": "user", "content": line}, {"role": "assistant", "content": reply}])[-24:]
+
+
+# ----------------------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Mega AI: your own free local AI, one file, Windows/macOS/Linux.")
+    ap.add_argument("--model", default="", help="Ollama model name (default: strongest one that fits this machine)")
+    ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST", DEFAULT_HOST))
+    ap.add_argument("--once", default="", help="ask one question, print the answer and exit")
+    ap.add_argument("--web", action="store_true", help="serve a local web chat page instead of the terminal chat")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--list", action="store_true", help="show hardware, picked model and installed models, then exit")
+    ap.add_argument("--no-install", action="store_true", help="never try to install Ollama")
+    ap.add_argument("--offline", action="store_true", help="do not fetch shared memory/prompt from GitHub")
+    ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--num-ctx", type=int, default=8192)
+    a = ap.parse_args(argv)
+    host = normalize_host(a.host)
+    options = {"temperature": a.temperature, "num_ctx": a.num_ctx}
+
+    ram = total_ram_gb()
+    gpu_name, vram = gpu_info()
+    apple = sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    picked = a.model or pick_model(ram, vram, apple)
+
+    if a.list:
+        say(f"Machine: RAM {ram:.1f} GB, {gpu_name or 'no NVIDIA GPU'} {vram:.1f} GB, {platform.system()} {platform.machine()}")
+        say(f"Picked model: {picked}")
+        ollama = find_ollama()
+        say(f"Ollama: {ollama or 'not installed'}")
+        if server_up(host):
+            say("Installed models: " + (", ".join(installed_models(host)) or "(none)"))
+        else:
+            say("Installed models: (Ollama server is not running)")
+        return 0
+
+    ollama = find_ollama()
+    if not ollama:
+        if a.no_install:
+            raise SystemExit("Ollama is not installed. Install it from https://ollama.com/download and run again.")
+        ollama = install_ollama()
+    ensure_server(host, ollama)
+    model = ensure_model(host, picked)
+    _banner(model, ram, vram, gpu_name, host)
+
+    memory_state = {"text": load_memory(offline=a.offline)}
+    system_extra = remote_system_prompt(offline=a.offline)
+
+    def system_for(text: str) -> str:
+        return build_system_prompt(text, memory_state["text"], extra=system_extra)
+
+    if a.once:
+        msgs = [{"role": "system", "content": system_for(a.once)}, {"role": "user", "content": a.once}]
+        try:
+            say(chat_once(host, model, msgs, options))
+        except Exception as e:  # noqa: BLE001
+            say("[error] " + str(e))
+            return 1
+        return 0
+    if a.web:
+        serve_web(host, model, system_for, a.port, open_browser=not a.no_browser, options=options)
+        return 0
+    repl(host, model, memory_state, options=options, offline=a.offline, system_extra=system_extra, web_port=a.port)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        say("\nBye.")
+        sys.exit(0)

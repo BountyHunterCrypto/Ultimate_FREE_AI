@@ -2,6 +2,24 @@
 
 A private chat app. The web page is in `web/` and is served by GitHub Pages. The Cloudflare Worker in `worker/` sends messages to OpenRouter. Cloudflare KV stores chat memory (`MEMORY`) and the compiled prompt (`PROMPT`).
 
+## Local Mega AI (Windows, macOS, Linux) - fully free, on your own computer
+
+One file, `local_ai/mega_ai.py`, finds or installs Ollama, picks the strongest free open model that fits your RAM and graphics card, downloads it once, and opens a chat with long-term memory (`/remember <fact>`) and an optional local web page (`--web`). No API keys, no accounts, no cloud, no cost.
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main/local_ai/install_windows.ps1 -OutFile "$env:TEMP\mega_install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\mega_install.ps1"
+```
+
+**macOS or Linux** (Terminal):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main/local_ai/install_macos_linux.sh | bash
+```
+
+Full guide, commands and model table: [local_ai/README.md](local_ai/README.md). Shared long-term memory: [memory/MEMORY.md](memory/MEMORY.md).
+
 ## Prompt modules
 
 - Prompt modules are the `.md` files in `prompts/modules/`.

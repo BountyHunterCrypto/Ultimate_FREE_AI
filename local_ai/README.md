@@ -1,0 +1,95 @@
+# Mega AI: your own fully free AI on Windows, macOS and Linux
+
+One file (`mega_ai.py`) does everything. No API keys, no accounts, no cloud, no cost. It:
+
+1. finds **Ollama** (the free local model runner) and installs it if it is missing;
+2. checks your RAM and graphics card and picks the **strongest free open model that fits**;
+3. downloads the model once (Ollama caches it) and starts the local server if needed;
+4. gives the model a **brain**: a system prompt plus long-term memory with spreading-activation recall;
+5. opens a **terminal chat** or a **local web chat page** (`--web`).
+
+It needs only Python 3.9+ (already on macOS/Linux; on Windows get it from <https://www.python.org/downloads/> and tick "Add python.exe to PATH").
+
+## Copy-paste install
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main/local_ai/install_windows.ps1 -OutFile "$env:TEMP\mega_install.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\mega_install.ps1"
+```
+
+**macOS** (Terminal):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main/local_ai/install_macos_linux.sh | bash
+```
+
+**Linux** (Terminal):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BountyHunterCrypto/Ultimate_FREE_AI/main/local_ai/install_macos_linux.sh | bash
+```
+
+The installer saves `mega_ai.py` to `MegaAI` in your home folder and starts it. Run it again any time with `python mega_ai.py` (Windows: `python %USERPROFILE%\MegaAI\mega_ai.py`). Re-running the install command updates to the latest version.
+
+## What model will it pick?
+
+The strongest current free model that fits (December 2026 Ollama library). Override with `--model NAME`.
+
+| Your machine | Model | Download |
+|---|---|---|
+| 8 GB RAM | `qwen3.5:4b` | 3.3 GB |
+| 16 GB RAM or 6+ GB VRAM | `qwen3.5:9b` | 6.6 GB |
+| 10+ GB VRAM | `gemma4:12b` | 8 GB |
+| 18+ GB VRAM | `gpt-oss:20b` | 14 GB |
+| 24 GB VRAM or 32 GB Mac | `qwen3.8:27b` | 18 GB |
+| 64 GB+ RAM | `qwen4:35b-a3b` | 37 GB |
+| 80 GB+ VRAM / 128 GB RAM | `gpt-120b` | 65 GB |
+
+If the first choice cannot be downloaded, it falls back to `qwen3.5:9b`, `qwen3.5:4b`, `llama3.1:8b`, then `llama3.2:3b`. An already-installed model is never downloaded again.
+
+## Using it
+
+```
+python mega_ai.py                    # terminal chat
+python mega_ai.py --web              # local web chat page at http://127.0.0.1:8765
+python mega_ai.py --once "hello"     # one answer and exit
+python mega_ai.py --model qwen3.8:27b
+python mega_ai.py --list             # hardware, picked model, installed models
+```
+
+Terminal commands:
+
+| Command | What it does |
+|---|---|
+| `/remember <fact>` | saves a fact to your long-term memory (used in every future chat) |
+| `/memory` | shows your long-term memory |
+| `/recall <query>` | shows which memories the brain picks for a question |
+| `/models`, `/pull <name>`, `/model <name>` | list, download and switch models |
+| `/reset`, `/save`, `/brain`, `/web`, `/help`, `/exit` | clear chat, save chat, brain stats, web page, help, quit |
+
+In the web chat, start a message with `/remember <fact>` to teach it something.
+
+## The brain (memory)
+
+- **Shared memory** lives in this repo at `memory/MEMORY.md` (fetched and cached; edit it or comment `remember: <fact>` on any issue of `roblox-ai-starter`).
+- **Your own memory** lives in `~/.mega_ai/memory.md` on your computer (`/remember`).
+- On every message, `brain/assoc.py`-style **spreading activation** picks the 8 memories most relevant to what you asked (query words light up -> memories -> co-occurring words -> more memories) instead of dumping everything into the prompt.
+- `~/.mega_ai/system_prompt.md` caches the shared system prompt (`local_ai/SYSTEM_PROMPT.md`); `--offline` skips GitHub and uses the caches / built-in prompt.
+
+## Fly-brain experiment
+
+The fruit-fly connectome simulation is a **separate experiment**, not part of this language model: a connectome (the wiring diagram of a fly brain) cannot be "uploaded into" an LLM to make it smarter. YouTubers' fly-brain projects simulate the brain's neurons to drive a body; see `brain/fly_sim.py` and the **BRAIN: simulate the fruit-fly connectome** workflow in `roblox-ai-starter`. You can run it locally too:
+
+```bash
+pip install numpy scipy pandas pyarrow
+python -m brain.fly_sim --duration 500 --dt 0.5 --out brain/results/FLY_BRAIN_LATEST.md
+```
+
+## Troubleshooting
+
+- **"Python 3 is needed"**: install Python 3 from python.org (Windows: tick "Add python.exe to PATH") and run the install command again.
+- **Ollama installer opened and nothing else happened** (Windows without winget): finish the installer, then run the install command again.
+- **A download stopped halfway**: run it again; Ollama resumes where it left off.
+- **Slow answers**: you are probably running a model larger than your GPU can hold. Try `--model qwen3.5:4b` or a smaller model from the table.
+- **`--list`** shows what was detected and which model would be picked.
