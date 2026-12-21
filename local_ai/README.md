@@ -68,6 +68,7 @@ Terminal commands:
 | `/memory` | shows your long-term memory |
 | `/recall <query>` | shows which memories the brain picks for a question |
 | `/models`, `/pull <name>`, `/model <name>` | list, download and switch models |
+| `/good` / `/bad` | rate the last answer: the memories it used are boosted or lowered for future recall |
 | `/web <url>` | fetch a web page and pin it into this chat (then ask about it) |
 | `/learn` | pull durable facts about you out of this chat into long-term memory |
 | `/compact` | summarize the chat so far into a short recap (keeps long chats fast) |
@@ -97,6 +98,9 @@ Example: `python mega_ai.py --once "What should I add to steal_a_dino_egg V_11? 
 - **Your own memory** lives in `~/.mega_ai/memory.md` on your computer (`/remember`).
 - On every message, `brain/assoc.py`-style **spreading activation** picks the 8 memories most relevant to what you asked (query words light up -> memories -> co-occurring words -> more memories) instead of dumping everything into the prompt.
 - `~/.mega_ai/system_prompt.md` caches the shared system prompt (`local_ai/SYSTEM_PROMPT.md`); `--offline` skips GitHub and uses the caches / built-in prompt.
+- **Sparse Kenyon code** (fly mushroom body): every word's character trigrams hash to a sparse k-of-n code, so a typo like "cloudflar" still recalls "Cloudflare" with no embedding model.
+- **Conversation heading** (fly central complex): a decaying topic vector carried across turns, so a short follow-up like "how do I ship it?" recalls the right memories from the previous topic.
+- **Dopamine-style reward** (`/good`, `/bad`): the memories that were used in the last answer are eligible; rating the answer nudges their weights up or down and every weight slowly decays back to neutral. Helpful facts rank higher over time.
 - **Sleep consolidation** (`brain/sleep.py`, weekly + `brain: sleep` comment on GitHub): like a brain replaying the day during sleep, it merges near-duplicate facts in `memory/MEMORY.md`, keeps the longer wording and newest date, and trims the oldest bullets only when over the cap. Your own `/remember` facts live only on your PC, so they never leave it.
 
 ## Fly-brain experiment

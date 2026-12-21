@@ -523,11 +523,44 @@ STOP = set(
     "had having there here what which who whom when where why how".split()
 )
 SPREAD = 0.35
+# Fly mushroom-body style expansion coding (Kenyon cells): each word's character trigrams hash to KENYON_K of
+# KENYON_DIM sparse cells, so typos and word variants ("cloudflar") still match ("Cloudflare").
+KENYON_DIM = 2048
+KENYON_K = 12
+CODE_WEIGHT = 1.0
+CODE_MIN = 0.08
+ALPHA = 0.25     # reward nudge per good/bad rating
+DECAY = 0.02     # pull weights toward 1.0 on each rating
+W_LO, W_HI = 0.25, 2.0
 
 
 def tokenize(text: str) -> list:
     return [w for w in re.findall(r"[a-z0-9_]+", (text or "").lower())
             if len(w) > 2 and w not in STOP and not w.isdigit()]
+
+
+def fact_key(item: str) -> str:
+    s = re.sub(r"^\s*[-*]\s+", "", (item or "").strip())
+    s = re.sub(r"^\d{4}-\d{2}-\d{2}:\s*", "", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def kenyon_code(text: str) -> set:
+    import hashlib
+    cells = set()
+    for w in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        grams = [w] if len(w) <= 3 else [w[i:i + 3] for i in range(len(w) - 2)]
+        for g in grams:
+            h = hashlib.sha256(g.encode("utf-8")).digest()
+            for j in range(KENYON_K):
+                cells.add(int.from_bytes(h[4 * j:4 * j + 4], "big") % KENYON_DIM)
+    return cells
+
+
+def code_similarity(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 def load_items(text: str) -> list:
@@ -539,10 +572,13 @@ def load_items(text: str) -> list:
     return items
 
 
-def recall(query: str, items: list, k: int = 6) -> list:
-    """Spreading-activation recall: query words light up -> memories -> co-occurring words -> memories."""
+def recall(query: str, items: list, k: int = 6, weights: dict | None = None) -> list:
+    """Recall = spreading activation over words + sparse Kenyon-code similarity (typo tolerant), times reward weight."""
+    if not items:
+        return []
     q = tokenize(query)
-    if not q or not items:
+    q_code = kenyon_code(query)
+    if not q and not q_code:
         return []
     item_words = [set(tokenize(it)) for it in items]
     word_mems: dict = {}
@@ -559,15 +595,61 @@ def recall(query: str, items: list, k: int = 6) -> list:
     scores = {}
     for i, ws in enumerate(item_words):
         s = sum(act.get(w, 0.0) for w in ws)
-        if s > 0:
-            scores[i] = s * (1.0 + 0.02 * (i / max(1, len(items) - 1 or 1)))
+        if q_code:
+            code = code_similarity(q_code, kenyon_code(items[i]))
+            if code >= CODE_MIN:
+                s += CODE_WEIGHT * code
+        if s <= 0:
+            continue
+        s *= 1.0 + 0.02 * (i / max(1, len(items) - 1 or 1))
+        if weights:
+            s *= float(weights.get(fact_key(items[i]), 1.0))
+        scores[i] = s
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[: max(0, int(k))]
     return [(items[i], round(sc, 3)) for i, sc in ranked]
 
 
-def recall_text(query: str, memory_text: str, k: int = 6) -> str:
-    hits = recall(query, load_items(memory_text), k=k)
+def recall_text(query: str, memory_text: str, k: int = 6, weights: dict | None = None) -> str:
+    hits = recall(query, load_items(memory_text), k=k, weights=weights)
     return "\n".join(f"- {m}" for m, _ in hits)
+
+
+def update_heading(heading: dict, text: str, decay: float = 0.6, keep: int = 24) -> dict:
+    """Central-complex style heading: a decaying topic vector carried across turns, so follow-ups like
+    'how do I ship it?' still recall the right memories from the previous topic."""
+    h = {w: v * decay for w, v in (heading or {}).items() if v * decay > 0.05}
+    for w in tokenize(text):
+        h[w] = h.get(w, 0.0) + 1.0
+    return dict(sorted(h.items(), key=lambda kv: -kv[1])[:keep])
+
+
+def reward_path() -> Path:
+    return home_dir() / "reward.json"
+
+
+def load_weights(path=None) -> dict:
+    try:
+        d = json.loads(Path(path or reward_path()).read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in d.items() if isinstance(v, (int, float))} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_weights(weights: dict, path=None) -> None:
+    p = Path(path or reward_path())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(dict(sorted(weights.items())), indent=1) + "\n", encoding="utf-8")
+
+
+def reward_update(weights: dict, used_facts, reward: int) -> dict:
+    """Dopamine-style: nudge the memories that were used, decay every weight toward 1.0, clamp [0.25, 2.0]."""
+    reward = 1 if reward > 0 else (-1 if reward < 0 else 0)
+    w = {k: 1.0 + (float(v) - 1.0) * (1.0 - DECAY) for k, v in (weights or {}).items()}
+    for f in used_facts or []:
+        k = fact_key(f)
+        if k:
+            w[k] = min(W_HI, max(W_LO, w.get(k, 1.0) + ALPHA * reward))
+    return {k: round(v, 4) for k, v in w.items() if abs(v - 1.0) > 0.0005}
 
 
 def append_memory_file(path, fact: str, now: datetime | None = None, cap: int = MEMORY_CAP) -> str:
@@ -642,9 +724,10 @@ def remote_system_prompt(offline: bool = False) -> str:
     return ""
 
 
-def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8, roblox: str = "") -> str:
+def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8, roblox: str = "",
+                        weights: dict | None = None) -> str:
     parts = [extra.strip() if (extra or "").strip() else DEFAULT_SYSTEM]
-    relevant = recall_text(user_text, memory_text, k=k)
+    relevant = recall_text(user_text, memory_text, k=k, weights=weights)
     if relevant:
         parts.append("What you remember about the owner and this project (most relevant first):\n" + relevant)
     if (roblox or "").strip():
@@ -657,7 +740,10 @@ def make_system_builder(memory_state: dict, state: dict, system_extra: str = "")
     def system_for(text: str, force_roblox: bool = False) -> str:
         with_skill = bool(force_roblox or state.get("roblox_always") or is_roblox_question(text, state.get("games")))
         rx = roblox_context(state.get("repo"), state.get("games") or [], with_skill)
-        prompt = build_system_prompt(text, memory_state["text"], extra=system_extra, roblox=rx)
+        heading = state.get("heading") or []
+        mem_query = text + (" " + " ".join(heading) if heading else "")  # heading keeps follow-ups on topic
+        prompt = build_system_prompt(mem_query, memory_state["text"], extra=system_extra, roblox=rx,
+                                     weights=state.get("weights"))
         if state.get("pinned"):
             prompt += "\n\nFiles the owner pinned for this chat:\n" + state["pinned"][-12000:]
         return prompt
@@ -815,6 +901,8 @@ Commands:
   /reset                forget the current conversation (memory is kept)
   /save                 save this conversation to a text file
   /brain                show brain / memory stats
+  /good                 the last answer was good: boost the memories it used (dopamine-style reward)
+  /bad                  the last answer was bad: lower the memories it used
   /web                  open the web chat page (in the background)
   /web <url>            fetch a web page and pin it into this chat (then ask about it)
   /learn                pull durable facts about you out of this chat into long-term memory
@@ -846,6 +934,9 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
          web_port: int = 8765, state=None) -> None:
     history: list = []
     state = state if state is not None else {"repo": find_roblox_repo(), "games": [], "roblox_always": False, "pinned": ""}
+    state.setdefault("heading", [])
+    state.setdefault("weights", load_weights())
+    state.setdefault("last_used", [])
     if state.get("repo") and not state.get("games"):
         state["games"] = roblox_games(state["repo"])
     system_for = make_system_builder(memory_state, state, system_extra)
@@ -898,6 +989,8 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             continue
         if line == "/reset":
             history = []
+            state["heading"] = []
+            state["last_used"] = []
             say("Conversation cleared. Memory is kept.")
             continue
         if line == "/brain":
@@ -905,7 +998,20 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             words = set()
             for it in items:
                 words.update(tokenize(it))
-            say(f"Brain: {len(items)} memories, {len(words)} linked words, spreading activation {SPREAD}.")
+            say(f"Brain: {len(items)} memories, {len(words)} linked words, spreading activation {SPREAD}, "
+                f"Kenyon code {KENYON_K}-of-{KENYON_DIM}, {len(state.get('weights') or {})} reward-weighted facts.")
+            continue
+        if line in ("/good", "/bad"):
+            used = state.get("last_used") or []
+            if not used:
+                say("Nothing to rate yet - ask something first, then /good or /bad right after the answer.")
+                continue
+            reward = 1 if line == "/good" else -1
+            state["weights"] = reward_update(state.get("weights") or {}, used, reward)
+            save_weights(state["weights"])
+            say(("Noted: good answer. " if reward > 0 else "Noted: bad answer. ")
+                + f"Adjusted {len(used)} memories used for the last answer; they will rank "
+                + ("higher" if reward > 0 else "lower") + " next time.")
             continue
         if line == "/web":
             httpd, actual = make_web_server(host, model, lambda text: system_for(text), web_port, options)
@@ -1039,6 +1145,9 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
         if line.startswith("/"):
             say("Unknown command. /help shows the commands.")
             continue
+        state["heading"] = update_heading(state.get("heading") or {}, line)
+        mem_query = line + " " + " ".join(state["heading"])
+        state["last_used"] = [m for m, _ in recall(mem_query, load_items(memory_state["text"]), k=8, weights=state.get("weights"))]
         messages = [{"role": "system", "content": system_for(line, force_roblox=force_roblox)}] + history + \
                    [{"role": "user", "content": line}]
         say("mega> ", end="")
@@ -1107,7 +1216,8 @@ def main(argv=None) -> int:
     repo = Path(a.repo).expanduser() if a.repo else find_roblox_repo()
     if repo and not (repo / "Roblox_Games").is_dir():
         repo = None
-    state = {"repo": repo, "games": roblox_games(repo) if repo else [], "roblox_always": bool(a.roblox), "pinned": ""}
+    state = {"repo": repo, "games": roblox_games(repo) if repo else [], "roblox_always": bool(a.roblox), "pinned": "",
+             "heading": [], "weights": load_weights(), "last_used": []}
     system_for = make_system_builder(memory_state, state, system_extra)
     if repo:
         say(f" Roblox repo: {repo} ({len(state['games'])} games; /games to list, /roblox on to force the Luau skill pack)")
