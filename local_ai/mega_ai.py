@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -534,9 +535,19 @@ DECAY = 0.02     # pull weights toward 1.0 on each rating
 W_LO, W_HI = 0.25, 2.0
 
 
-def tokenize(text: str) -> list:
-    return [w for w in re.findall(r"[a-z0-9_]+", (text or "").lower())
-            if len(w) > 2 and w not in STOP and not w.isdigit()]
+SMALL_MEMORY_ITEMS = 16
+SMALL_MEMORY_CHARS = 3500
+
+
+@lru_cache(maxsize=4096)
+def _tokenize_cached(text: str) -> tuple:
+    # Two-letter words stay ("pc", "ai", "os"): dropping them made "what is my PC's GPU" miss the PC fact.
+    return tuple(w for w in re.findall(r"[a-z0-9_]+", (text or "").lower())
+                 if len(w) > 1 and w not in STOP and not w.isdigit())
+
+
+def tokenize(text: str) -> tuple:
+    return _tokenize_cached(text or "")
 
 
 def fact_key(item: str) -> str:
@@ -545,7 +556,8 @@ def fact_key(item: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def kenyon_code(text: str) -> set:
+@lru_cache(maxsize=4096)
+def _kenyon_cached(text: str) -> frozenset:
     import hashlib
     cells = set()
     for w in re.findall(r"[a-z0-9]+", (text or "").lower()):
@@ -554,7 +566,11 @@ def kenyon_code(text: str) -> set:
             h = hashlib.sha256(g.encode("utf-8")).digest()
             for j in range(KENYON_K):
                 cells.add(int.from_bytes(h[4 * j:4 * j + 4], "big") % KENYON_DIM)
-    return cells
+    return frozenset(cells)
+
+
+def kenyon_code(text: str) -> frozenset:
+    return _kenyon_cached(text or "")
 
 
 def code_similarity(a: set, b: set) -> float:
@@ -610,7 +626,13 @@ def recall(query: str, items: list, k: int = 6, weights: dict | None = None) -> 
 
 
 def recall_text(query: str, memory_text: str, k: int = 6, weights: dict | None = None) -> str:
-    hits = recall(query, load_items(memory_text), k=k, weights=weights)
+    items = load_items(memory_text)
+    if not items:
+        return ""
+    hits = recall(query, items, k=k, weights=weights)
+    if len(items) <= SMALL_MEMORY_ITEMS and len(memory_text) <= SMALL_MEMORY_CHARS:
+        ranked = [m for m, _ in hits]  # small memory fits whole: relevant first, then the rest
+        return "\n".join(f"- {m}" for m in ranked + [it for it in items if it not in ranked])
     return "\n".join(f"- {m}" for m, _ in hits)
 
 
@@ -676,6 +698,39 @@ def append_memory_file(path, fact: str, now: datetime | None = None, cap: int = 
     tmp.write_text("\n".join(header + bullets).rstrip("\n") + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return bullet
+
+
+def remove_memory_file(path, text: str) -> list:
+    """Remove local memory bullets whose fact contains `text` (case-insensitive). Returns the removed lines."""
+    needle = re.sub(r"\s+", " ", (text or "").strip()).lower()
+    if not needle:
+        return []
+    path = Path(path)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    kept, removed = [], []
+    for ln in lines:
+        if ln.strip()[:2] in ("- ", "* ") and needle in re.sub(r"\s+", " ", ln[2:].strip()).lower():
+            removed.append(ln.strip())
+        else:
+            kept.append(ln)
+    if removed:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text("\n".join(kept).rstrip("\n") + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    return removed
+
+
+def save_chat(history: list) -> Path:
+    """Save a conversation to ~/.mega_ai/chats/chat-<timestamp>.md and return the path."""
+    d = home_dir() / "chats"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / ("chat-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".md")
+    path.write_text("# Mega AI chat " + datetime.now().strftime("%Y-%m-%d %H:%M") + "\n\n"
+                    + "\n\n".join(f"**{m['role']}**: {m['content']}" for m in history) + "\n", encoding="utf-8")
+    return path
 
 
 def load_memory(offline: bool = False) -> str:
@@ -812,11 +867,16 @@ q.addEventListener('input',()=>{q.style.height='auto';q.style.height=Math.min(q.
 q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();f.requestSubmit()}});
 f.addEventListener('submit',async e=>{
   e.preventDefault();const text=q.value.trim();if(!text||busy)return;busy=true;send.disabled=true;q.value='';q.style.height='auto';
-  add('user',text);const box=add('bot','...');
+  add('user',text);const box=add('bot','');let reply='';
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messages:history.concat([{role:'user',content:text}])})});
-    const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    box.textContent=d.reply;history.push({role:'user',content:text},{role:'assistant',content:d.reply});history=history.slice(-24);
+    const r=await fetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({stream:true,messages:history.concat([{role:'user',content:text}])})});
+    if(!r.ok){let d={};try{d=await r.json()}catch(_){}throw new Error(d.error||('HTTP '+r.status));}
+    const reader=r.body.getReader(),dec=new TextDecoder();let buf='';
+    for(;;){const {value,done}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;
+      while((i=buf.indexOf('\n'))!==-1){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;const m=JSON.parse(line);
+        if(m.error)throw new Error(m.error);if(m.delta){reply+=m.delta;box.textContent=reply;log.scrollTop=log.scrollHeight;}}}
+    if(!reply)throw new Error('Empty reply');
+    history.push({role:'user',content:text},{role:'assistant',content:reply});history=history.slice(-24);
   }catch(err){box.className='msg err';box.textContent='Error: '+err.message}
   busy=false;send.disabled=false;q.focus();log.scrollTop=log.scrollHeight;
 });
@@ -860,6 +920,19 @@ def make_web_server(host: str, model: str, system_builder, port: int = 8765, opt
                            and m.get("role") in ("user", "assistant") and m.get("content")][-24:]
                 last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
                 msgs = [{"role": "system", "content": system_builder(last_user)}] + history
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    try:
+                        for piece in chat_stream(host, state["model"], msgs, options):
+                            self.wfile.write((json.dumps({"delta": piece}) + "\n").encode("utf-8"))
+                            self.wfile.flush()
+                        self.wfile.write(b'{"done": true}\n')
+                    except Exception as e:  # noqa: BLE001
+                        self.wfile.write((json.dumps({"error": str(e)[:300]}) + "\n").encode("utf-8"))
+                    return
                 reply = chat_once(host, state["model"], msgs, options)
                 self._send(200, json.dumps({"reply": reply}), "application/json")
             except Exception as e:  # noqa: BLE001
@@ -893,6 +966,7 @@ HELP = """Ask me anything - general questions, coding, writing, planning, or you
 Commands:
   /help                 show this help
   /remember <fact>      save a fact to your long-term memory (used in every future chat)
+  /forget <text>        remove local memory facts that contain <text>
   /memory               show your long-term memory
   /recall <query>       show which memories the brain picks for a question
   /models               list installed models
@@ -941,18 +1015,27 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
         state["games"] = roblox_games(state["repo"])
     system_for = make_system_builder(memory_state, state, system_extra)
 
+    def finish() -> None:
+        if len(history) >= 2:  # auto-save the conversation, so nothing is lost
+            try:
+                say("Chat saved to " + str(save_chat(history)))
+            except OSError:
+                pass
+        say("Bye.")
+
     say("Ask me anything (general questions, coding, writing, or your Roblox games). /help shows the commands, /exit quits.\n")
     while True:
         try:
             line = input("you> ").strip()
         except (EOFError, KeyboardInterrupt):
-            say("\nBye.")
+            say("")
+            finish()
             return
         if not line:
             continue
         force_roblox = False
         if line in ("/exit", "/quit", "exit", "quit"):
-            say("Bye.")
+            finish()
             return
         if line == "/help":
             say(HELP)
@@ -965,6 +1048,14 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             append_memory_file(home_dir() / "memory.md", fact)
             memory_state["text"] = load_memory(offline=offline)
             say("Saved to memory: " + fact)
+            continue
+        if line.startswith("/forget "):
+            removed = remove_memory_file(home_dir() / "memory.md", line[len("/forget "):].strip())
+            if removed:
+                memory_state["text"] = load_memory(offline=offline)
+                say(f"Forgot {len(removed)} fact(s):\n" + "\n".join(removed[:10]))
+            else:
+                say("No local memory fact matched. (Shared facts from GitHub are read-only here.)")
             continue
         if line.startswith("/recall "):
             query = line[len("/recall "):].strip()
@@ -1019,11 +1110,7 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             say(f"Web chat: http://127.0.0.1:{actual}/")
             continue
         if line == "/save":
-            d = home_dir() / "chats"
-            d.mkdir(parents=True, exist_ok=True)
-            path = d / ("chat-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".md")
-            path.write_text("\n\n".join(f"**{m['role']}**: {m['content']}" for m in history), encoding="utf-8")
-            say("Saved to " + str(path))
+            say("Saved to " + str(save_chat(history)))
             continue
         # ----- Roblox tools (general AI first, Roblox when you need it) -----
         if line == "/games":

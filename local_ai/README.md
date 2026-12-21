@@ -65,6 +65,7 @@ Terminal commands:
 | Command | What it does |
 |---|---|
 | `/remember <fact>` | saves a fact to your long-term memory (used in every future chat) |
+| `/forget <text>` | removes local memory facts that contain `<text>` |
 | `/memory` | shows your long-term memory |
 | `/recall <query>` | shows which memories the brain picks for a question |
 | `/models`, `/pull <name>`, `/model <name>` | list, download and switch models |
@@ -101,7 +102,8 @@ Example: `python mega_ai.py --once "What should I add to steal_a_dino_egg V_11? 
 - **Sparse Kenyon code** (fly mushroom body): every word's character trigrams hash to a sparse k-of-n code, so a typo like "cloudflar" still recalls "Cloudflare" with no embedding model.
 - **Conversation heading** (fly central complex): a decaying topic vector carried across turns, so a short follow-up like "how do I ship it?" recalls the right memories from the previous topic.
 - **Dopamine-style reward** (`/good`, `/bad`): the memories that were used in the last answer are eligible; rating the answer nudges their weights up or down and every weight slowly decays back to neutral. Helpful facts rank higher over time.
-- **Sleep consolidation** (`brain/sleep.py`, weekly + `brain: sleep` comment on GitHub): like a brain replaying the day during sleep, it merges near-duplicate facts in `memory/MEMORY.md`, keeps the longer wording and newest date, and trims the oldest bullets only when over the cap. Your own `/remember` facts live only on your PC, so they never leave it.
+- **Sleep consolidation** (`brain/sleep.py`, weekly + `brain: sleep` comment on GitHub): like a brain replaying the day during sleep, it merges near-duplicate facts in `memory/MEMORY.md`, keeps the longer wording and newest date, trims the oldest bullets only when over the cap, and prunes reward weights for facts that were merged away or forgotten. Your own `/remember` facts live only on your PC, so they never leave it.
+- **Chats auto-save**: when you exit the terminal chat (or type `/save`), the conversation is written to `~/.mega_ai/chats/chat-<date>.md`. The local web page streams replies as they are generated.
 
 ## Fly-brain experiment
 
