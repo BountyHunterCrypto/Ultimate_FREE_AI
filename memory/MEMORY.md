@@ -11,4 +11,5 @@ local Mega AI.
 - 2026-12-20: The Cloudflare account is on the Workers Free plan (confirmed by the owner). It hosts the scheduler Worker, the key-proxy Worker and the Ultimate_FREE_AI chat proxy.
 - 2026-12-20: The owner's PC is Windows with 32 GB RAM and an i9-12900K, with Ollama installed. The local Mega AI should pick the strongest free model that fits the machine.
 - 2026-12-20: The owner wants a fully free, GitHub-hosted AI that remembers things and runs by itself; the fly-brain connectome simulation is a separate experiment, not part of the language model.
+- 2026-12-21: The AI is general-purpose: use it for anything (questions, writing, coding, planning). It is also tuned for Roblox/Luau work: games live in Roblox_Games/<game>/<game>V_<n>/ (Rojo layout, server-authoritative remotes, phone-first GUI, SHIP flow); the dino game steal_a_dino_egg is the main one, and the phone control page works for any game.
 - 2026-12-21: The owner's PC has an NVIDIA RTX 2060 with 6 GB of VRAM, 32 GB of RAM and an i9-12900K CPU.

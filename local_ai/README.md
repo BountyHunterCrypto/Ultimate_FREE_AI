@@ -1,5 +1,7 @@
 # Mega AI: your own fully free AI on Windows, macOS and Linux
 
+Mega AI is a **general-purpose** assistant - questions, learning, writing, planning, coding in any language, life admin - that is also **tuned for Roblox game work**. Use it for anything.
+
 One file (`mega_ai.py`) does everything. No API keys, no accounts, no cloud, no cost. It:
 
 1. finds **Ollama** (the free local model runner) and installs it if it is missing;
@@ -69,6 +71,22 @@ Terminal commands:
 | `/reset`, `/save`, `/brain`, `/web`, `/help`, `/exit` | clear chat, save chat, brain stats, web page, help, quit |
 
 In the web chat, start a message with `/remember <fact>` to teach it something.
+
+## Roblox tools (built in, automatic)
+
+When Mega AI finds your `roblox-ai-starter` repo on the PC (current folder, `MEGA_ROBLOX_REPO`, `--repo <path>`, or the usual places like `~/roblox-ai-starter`) it knows your games and switches on the Roblox/Luau skill pack automatically for Roblox questions (Rojo layout, server-authoritative remotes with validation, DataStore `pcall`, phone-first GUI, version folders, SHIP flow). Other questions stay general.
+
+| Command | What it does |
+|---|---|
+| `/games` | lists every game in `Roblox_Games/`: latest and live version, play link, description |
+| `/game <name>` | one game: versions, play/test links, newest `VERSION_NOTES.md` |
+| `/roblox on` / `/roblox off` | always include / auto-detect the Roblox/Luau skill pack |
+| `/roblox <question>` | ask a Roblox question with the skill pack forced on |
+| `/read <path>` | pin a repo file (for example a game script) into this chat's context |
+| `/check <game> [ver]` | run `scripts/game_quality_check.py` on a game version |
+| `/repo [path]` | show or set the roblox-ai-starter folder |
+
+Example: `python mega_ai.py --once "What should I add to steal_a_dino_egg V_11? Check the latest notes first."` - it sees the game list and, if you `/read` a file or mention the game, uses the Luau rules.
 
 ## The brain (memory)
 

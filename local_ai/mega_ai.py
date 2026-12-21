@@ -47,13 +47,115 @@ MEMORY_HEADER = (
     "One fact per line. Type /remember <fact> in Mega AI to add one.\n"
 )
 DEFAULT_SYSTEM = (
-    "You are Mega AI, the owner's own free AI running on their computer. You are direct, accurate, practical and "
-    "friendly. Answer first, then the details. Use short paragraphs and lists only when they help. When you are not "
-    "sure, say so in a few words and still give your best answer. Never invent facts about the owner; the memories "
-    "below are what you know. Everything you suggest should be free or already owned by the owner unless they say "
-    "otherwise. You may write code, explain things step by step, and help with any project."
+    "You are Mega AI, the owner's own free AI running on their computer. You are a general-purpose assistant: you can "
+    "help with anything - questions, learning, writing, planning, life admin, coding in any language, and the owner's "
+    "Roblox games. You are direct, accurate, practical and friendly. Answer first, then the details. Use short "
+    "paragraphs and lists only when they help. When you are not sure, say so in a few words and still give your best "
+    "answer. Never invent facts about the owner; the memories below are what you know. Everything you suggest should "
+    "be free or already owned by the owner unless they say otherwise."
 )
 MODEL_FALLBACKS = ["qwen3.5:9b", "qwen3.5:4b", "llama3.1:8b", "llama3.2:3b"]
+
+# Roblox / Luau skill pack, injected only when the question is about Roblox (or /roblox is on). Mirrors the repo's
+# .claude/skills/roblox-luau/SKILL.md and the game quality bar in AGENTS.md.
+ROBLOX_KEYWORDS = (
+    "roblox", "luau", "rojo", "roblox studio", "datastore", "remotevent", "remotefunction", "remote event", "remote function",
+    "gamepass", "developer product", "robux", "obby", "tycoon", "simulator", "rebirth", "rbxl", "rblx", "stylua", "selene",
+    "my game", "steal_a_dino_egg", "baking_game", "place_id", "universe_id", "proximityprompt", "humanoid", "startergui",
+    "starterplayer", "serverscriptservice", "replicatedstorage", "marketplaceservice", "bindtoclose", "playerremoving",
+)
+ROBLOX_SKILL = """Roblox / Luau skill pack (use it for any Roblox work):
+- Project layout (Rojo): default.project.json maps src/server -> ServerScriptService.Server (Scripts: *.server.luau or init.server.luau), src/client -> StarterPlayer.StarterPlayerScripts.Client (LocalScripts: *.client.luau or init.client.luau), src/shared -> ReplicatedStorage.Shared (ModuleScripts: *.luau). File ending decides the script type. Shared code both sides need goes in src/shared; never put secrets or anti-cheat logic there.
+- Services: game:GetService("Players") etc. in locals at the top. WaitForChild for replicated instances, FindFirstChild when absence is normal. Use task.wait / task.spawn / task.delay, not wait/spawn/delay. Clean up per-player tables in Players.PlayerRemoving.
+- The server is the authority for coins, inventory, damage, rewards. Treat every RemoteEvent argument as hostile: check typeof(x), ranges, integer/NaN, allowed values, game state, and rate-limit per player. Never let the client say how much money/XP it gets. Avoid RemoteFunction:InvokeClient. Keep remote names in one shared module.
+- Typed Luau: start scripts with --!strict, annotate parameters/returns, use `unknown` for remote args then narrow with typeof, modern syntax (string interpolation, if-expressions, +=).
+- Data: wrap DataStore calls in pcall, save on PlayerRemoving and game:BindToClose, keep data small and versioned.
+- Quality bar: playable loop first (join, goal, one action, feedback, repeat); phone-first GUI (Scale sizes + UISizeConstraint, 44px buttons, bottom corners free, close button on every panel); fair monetization only when asked, ids in one Config with 0 = off, ProcessReceipt records PurchaseId.
+- Checks before committing: stylua src, selene src, rojo build -o /tmp/check.rbxlx. You cannot run Roblox Studio; say what to test in game.
+- Repo games live in Roblox_Games/<game>/<game>V_<n>/ (each version is a complete Rojo project with VERSION_NOTES.md; game.json has latest_version, live_version, live/test place ids, history). Never edit a merged version: copy to V_<n+1>. Pushing a new version starts SHIP (checks, test place, live place, play links). The starter at repo root src/ is never overwritten."""
+
+
+def find_roblox_repo():
+    """Locate the owner's roblox-ai-starter checkout (env MEGA_ROBLOX_REPO, the current folder, or common places)."""
+    cands = []
+    for env in ("MEGA_ROBLOX_REPO", "ROBLOX_REPO"):
+        if os.environ.get(env):
+            cands.append(Path(os.environ[env]))
+    here = Path.cwd().resolve()
+    cands += [here] + list(here.parents)[:3]
+    home = Path.home()
+    cands += [home / "roblox-ai-starter", home / "OneDrive" / "Documents" / "Default Project" / "roblox-ai-starter",
+              home / "Documents" / "roblox-ai-starter", home / "Desktop" / "roblox-ai-starter"]
+    for c in cands:
+        try:
+            if (c / "Roblox_Games").is_dir():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def roblox_games(repo) -> list:
+    """Every game folder with a game.json: name, versions, live/latest version, place ids, description."""
+    out = []
+    if not repo:
+        return out
+    root = Path(repo) / "Roblox_Games"
+    if not root.is_dir():
+        return out
+    for gdir in sorted(root.iterdir()):
+        gj = gdir / "game.json"
+        if not gdir.is_dir() or gdir.name.startswith("_") or not gj.is_file():
+            continue
+        try:
+            data = json.loads(gj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        versions = sorted([p.name for p in gdir.iterdir() if p.is_dir() and re.match(re.escape(gdir.name) + r"V_\d+$", p.name)],
+                          key=lambda n: int(n.rsplit("V_", 1)[1]))
+        out.append({
+            "name": data.get("name") or gdir.name,
+            "latest_version": data.get("latest_version"),
+            "live_version": data.get("live_version"),
+            "live_place_id": data.get("live_place_id") or data.get("place_id"),
+            "test_place_id": data.get("test_place_id"),
+            "description": (data.get("description") or "").strip(),
+            "versions": versions,
+        })
+    return out
+
+
+def format_games(games: list) -> str:
+    if not games:
+        return "(no Roblox_Games found - set the repo with /repo <path>)"
+    lines = []
+    for g in games:
+        live = f"V_{g['live_version']}" if g.get("live_version") else "not live yet"
+        latest = f"V_{g['latest_version']}" if g.get("latest_version") else "?"
+        link = f" | play: https://www.roblox.com/games/{g['live_place_id']}" if g.get("live_place_id") else ""
+        lines.append(f"- {g['name']}: latest {latest}, live {live}, {len(g.get('versions') or [])} version(s){link}"
+                     + (f" - {g['description'][:90]}" if g.get("description") else ""))
+    return "\n".join(lines)
+
+
+def is_roblox_question(text: str, games=None) -> bool:
+    t = (text or "").lower()
+    if any(k in t for k in ROBLOX_KEYWORDS):
+        return True
+    for g in games or []:
+        name = str(g.get("name") or "").lower()
+        if name and name in t:
+            return True
+    return False
+
+
+def roblox_context(repo, games, with_skill: bool) -> str:
+    parts = []
+    if repo:
+        parts.append("Roblox workspace on this PC: " + str(repo) + "\nGames:\n" + format_games(games))
+    if with_skill:
+        parts.append(ROBLOX_SKILL)
+    return "\n\n".join(parts)
 
 # ----------------------------------------------------------------------------- small helpers
 
@@ -501,12 +603,52 @@ def remote_system_prompt(offline: bool = False) -> str:
     return ""
 
 
-def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8) -> str:
+def build_system_prompt(user_text: str, memory_text: str, extra: str = "", k: int = 8, roblox: str = "") -> str:
     parts = [extra.strip() if (extra or "").strip() else DEFAULT_SYSTEM]
     relevant = recall_text(user_text, memory_text, k=k)
     if relevant:
         parts.append("What you remember about the owner and this project (most relevant first):\n" + relevant)
+    if (roblox or "").strip():
+        parts.append(roblox.strip())
     return "\n\n".join(parts)
+
+
+def make_system_builder(memory_state: dict, state: dict, system_extra: str = ""):
+    """One system-prompt builder shared by the terminal chat, --once and the web page."""
+    def system_for(text: str, force_roblox: bool = False) -> str:
+        with_skill = bool(force_roblox or state.get("roblox_always") or is_roblox_question(text, state.get("games")))
+        rx = roblox_context(state.get("repo"), state.get("games") or [], with_skill)
+        prompt = build_system_prompt(text, memory_state["text"], extra=system_extra, roblox=rx)
+        if state.get("pinned"):
+            prompt += "\n\nFiles the owner pinned for this chat:\n" + state["pinned"][-12000:]
+        return prompt
+    return system_for
+
+
+def game_details(repo, name: str) -> str:
+    """Text summary of one game: versions, live/latest, links, and the newest VERSION_NOTES.md."""
+    if not repo:
+        return "No Roblox repo found. Set it with /repo <path>."
+    gdir = Path(repo) / "Roblox_Games" / name
+    if not gdir.is_dir():
+        return f"No game folder named {name}. Try /games."
+    out = []
+    for g in roblox_games(repo):
+        if g["name"] == name:
+            live = f"V_{g['live_version']}" if g.get("live_version") else "not live yet"
+            out.append(f"{name}: latest V_{g.get('latest_version')} | live {live} | versions: {', '.join(g.get('versions') or [])}")
+            if g.get("live_place_id"):
+                out.append(f"play: https://www.roblox.com/games/{g['live_place_id']}"
+                           + (f" | test: https://www.roblox.com/games/{g['test_place_id']}" if g.get("test_place_id") else ""))
+            if g.get("description"):
+                out.append(g["description"])
+            latest = f"V_{g.get('latest_version')}"
+            notes = gdir / f"{name}{latest}" / "VERSION_NOTES.md"
+            if notes.is_file():
+                lines = [ln for ln in notes.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                out.append(f"\nNewest notes ({notes.name}):\n" + "\n".join(lines[:18]))
+            break
+    return "\n".join(out) or f"Game {name} has no game.json yet."
 
 
 # ----------------------------------------------------------------------------- local web chat page
@@ -622,7 +764,8 @@ def serve_web(host: str, model: str, system_builder, port: int = 8765, open_brow
 # ----------------------------------------------------------------------------- terminal chat
 
 
-HELP = """Commands:
+HELP = """Ask me anything - general questions, coding, writing, planning, or your Roblox games.
+Commands:
   /help                 show this help
   /remember <fact>      save a fact to your long-term memory (used in every future chat)
   /memory               show your long-term memory
@@ -634,7 +777,15 @@ HELP = """Commands:
   /save                 save this conversation to a text file
   /brain                show brain / memory stats
   /web                  open the web chat page (in the background)
-  /exit                 quit"""
+  /exit                 quit
+Roblox tools (auto-detected when a roblox-ai-starter repo is on this PC; /repo <path> to point at it):
+  /games                list your Roblox games (latest/live version, play link)
+  /game <name>          one game: versions, links, newest VERSION_NOTES.md
+  /roblox on|off        always include the Roblox/Luau skill pack (default: only when the question is Roblox)
+  /roblox <question>    ask a Roblox question with the skill pack forced on
+  /read <path>          pin a repo file (e.g. a game script) into this chat's context
+  /check <game> [ver]   run scripts/game_quality_check.py on a game version
+  /repo [path]          show or set the roblox-ai-starter folder"""
 
 
 def _banner(model: str, ram: float, vram: float, gpu_name: str, host: str) -> None:
@@ -650,13 +801,14 @@ def _banner(model: str, ram: float, vram: float, gpu_name: str, host: str) -> No
 
 
 def repl(host: str, model: str, memory_state: dict, options=None, offline: bool = False, system_extra: str = "",
-         web_port: int = 8765) -> None:
+         web_port: int = 8765, state=None) -> None:
     history: list = []
+    state = state if state is not None else {"repo": find_roblox_repo(), "games": [], "roblox_always": False, "pinned": ""}
+    if state.get("repo") and not state.get("games"):
+        state["games"] = roblox_games(state["repo"])
+    system_for = make_system_builder(memory_state, state, system_extra)
 
-    def system_for(text: str) -> str:
-        return build_system_prompt(text, memory_state["text"], extra=system_extra)
-
-    say("Type your message and press Enter. /help shows the commands, /exit quits.\n")
+    say("Ask me anything (general questions, coding, writing, or your Roblox games). /help shows the commands, /exit quits.\n")
     while True:
         try:
             line = input("you> ").strip()
@@ -665,6 +817,7 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             return
         if not line:
             continue
+        force_roblox = False
         if line in ("/exit", "/quit", "exit", "quit"):
             say("Bye.")
             return
@@ -713,8 +866,7 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             say(f"Brain: {len(items)} memories, {len(words)} linked words, spreading activation {SPREAD}.")
             continue
         if line == "/web":
-            builder = lambda text: build_system_prompt(text, memory_state["text"], extra=system_extra)  # noqa: E731
-            httpd, actual = make_web_server(host, model, builder, web_port, options)
+            httpd, actual = make_web_server(host, model, lambda text: system_for(text), web_port, options)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             say(f"Web chat: http://127.0.0.1:{actual}/")
             continue
@@ -725,10 +877,77 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
             path.write_text("\n\n".join(f"**{m['role']}**: {m['content']}" for m in history), encoding="utf-8")
             say("Saved to " + str(path))
             continue
+        # ----- Roblox tools (general AI first, Roblox when you need it) -----
+        if line == "/games":
+            say(format_games(state.get("games") or []))
+            continue
+        if line.startswith("/game "):
+            say(game_details(state.get("repo"), line[len("/game "):].strip()))
+            continue
+        if line == "/repo" or line.startswith("/repo "):
+            arg = line[len("/repo"):].strip()
+            if arg:
+                p = Path(arg).expanduser()
+                if (p / "Roblox_Games").is_dir():
+                    state["repo"], state["games"] = p.resolve(), roblox_games(p.resolve())
+                    say("Roblox repo set to " + str(state["repo"]) + " (" + str(len(state["games"])) + " games)")
+                else:
+                    say("That folder has no Roblox_Games directory: " + str(p))
+            else:
+                say("Roblox repo: " + (str(state.get("repo")) if state.get("repo") else "(not found - use /repo <path>)")
+                    + " | Roblox mode always-on: " + ("yes" if state.get("roblox_always") else "no (auto)"))
+            continue
+        if line == "/roblox" or line.startswith("/roblox "):
+            arg = line[len("/roblox"):].strip()
+            low = arg.lower()
+            if low in ("on", "off"):
+                state["roblox_always"] = low == "on"
+                say("Roblox/Luau skill pack: " + ("always on" if state["roblox_always"] else "auto (only for Roblox questions)"))
+                continue
+            if not arg:
+                say("Roblox mode always-on: " + ("yes" if state.get("roblox_always") else "no (auto)")
+                    + " | repo: " + str(state.get("repo") or "(not found)"))
+                continue
+            line = arg  # /roblox <question>: ask it with the skill pack forced on
+            force_roblox = True
+        if line.startswith("/read "):
+            rel = line[len("/read "):].strip()
+            repo = state.get("repo")
+            target = Path(rel).expanduser()
+            if not target.is_absolute() and repo:
+                target = Path(repo) / rel
+            try:
+                text = target.read_text(encoding="utf-8", errors="replace")[:20000]
+                state["pinned"] = (state.get("pinned", "") + f"\n\n=== {rel} ===\n" + text)[-40000:]
+                say(f"Pinned {rel} ({len(text)} chars) into this chat's context.")
+                say("\n".join(text.splitlines()[:8]))
+            except OSError as e:
+                say("Could not read " + str(target) + ": " + str(e))
+            continue
+        if line.startswith("/check "):
+            args = line[len("/check "):].strip().split()
+            repo = state.get("repo")
+            if not repo or not args:
+                say("Usage: /check <game> [version]   (needs the roblox-ai-starter repo; /repo <path>)")
+                continue
+            script = Path(repo) / "scripts" / "game_quality_check.py"
+            if not script.is_file():
+                say("scripts/game_quality_check.py not found in " + str(repo))
+                continue
+            cmd = [sys.executable, str(script), args[0]] + args[1:2]
+            say("  $ " + " ".join(cmd))
+            try:
+                res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, timeout=180)
+                out = (res.stdout + res.stderr).strip().splitlines()
+                say("\n".join(out[-40:]) or "(no output)")
+            except Exception as e:  # noqa: BLE001
+                say("Check failed to run: " + str(e))
+            continue
         if line.startswith("/"):
             say("Unknown command. /help shows the commands.")
             continue
-        messages = [{"role": "system", "content": system_for(line)}] + history + [{"role": "user", "content": line}]
+        messages = [{"role": "system", "content": system_for(line, force_roblox=force_roblox)}] + history + \
+                   [{"role": "user", "content": line}]
         say("mega> ", end="")
         reply = ""
         try:
@@ -759,6 +978,8 @@ def main(argv=None) -> int:
     ap.add_argument("--offline", action="store_true", help="do not fetch shared memory/prompt from GitHub")
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--num-ctx", type=int, default=8192)
+    ap.add_argument("--repo", default="", help="roblox-ai-starter folder for the Roblox game tools (default: auto-detect)")
+    ap.add_argument("--roblox", action="store_true", help="always include the Roblox/Luau skill pack")
     a = ap.parse_args(argv)
     host = normalize_host(a.host)
     options = {"temperature": a.temperature, "num_ctx": a.num_ctx}
@@ -790,9 +1011,13 @@ def main(argv=None) -> int:
 
     memory_state = {"text": load_memory(offline=a.offline)}
     system_extra = remote_system_prompt(offline=a.offline)
-
-    def system_for(text: str) -> str:
-        return build_system_prompt(text, memory_state["text"], extra=system_extra)
+    repo = Path(a.repo).expanduser() if a.repo else find_roblox_repo()
+    if repo and not (repo / "Roblox_Games").is_dir():
+        repo = None
+    state = {"repo": repo, "games": roblox_games(repo) if repo else [], "roblox_always": bool(a.roblox), "pinned": ""}
+    system_for = make_system_builder(memory_state, state, system_extra)
+    if repo:
+        say(f" Roblox repo: {repo} ({len(state['games'])} games; /games to list, /roblox on to force the Luau skill pack)")
 
     if a.once:
         msgs = [{"role": "system", "content": system_for(a.once)}, {"role": "user", "content": a.once}]
@@ -805,7 +1030,8 @@ def main(argv=None) -> int:
     if a.web:
         serve_web(host, model, system_for, a.port, open_browser=not a.no_browser, options=options)
         return 0
-    repl(host, model, memory_state, options=options, offline=a.offline, system_extra=system_extra, web_port=a.port)
+    repl(host, model, memory_state, options=options, offline=a.offline, system_extra=system_extra, web_port=a.port,
+         state=state)
     return 0
 
 
