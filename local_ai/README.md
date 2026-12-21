@@ -68,6 +68,9 @@ Terminal commands:
 | `/memory` | shows your long-term memory |
 | `/recall <query>` | shows which memories the brain picks for a question |
 | `/models`, `/pull <name>`, `/model <name>` | list, download and switch models |
+| `/web <url>` | fetch a web page and pin it into this chat (then ask about it) |
+| `/learn` | pull durable facts about you out of this chat into long-term memory |
+| `/compact` | summarize the chat so far into a short recap (keeps long chats fast) |
 | `/reset`, `/save`, `/brain`, `/web`, `/help`, `/exit` | clear chat, save chat, brain stats, web page, help, quit |
 
 In the web chat, start a message with `/remember <fact>` to teach it something.
@@ -94,6 +97,7 @@ Example: `python mega_ai.py --once "What should I add to steal_a_dino_egg V_11? 
 - **Your own memory** lives in `~/.mega_ai/memory.md` on your computer (`/remember`).
 - On every message, `brain/assoc.py`-style **spreading activation** picks the 8 memories most relevant to what you asked (query words light up -> memories -> co-occurring words -> more memories) instead of dumping everything into the prompt.
 - `~/.mega_ai/system_prompt.md` caches the shared system prompt (`local_ai/SYSTEM_PROMPT.md`); `--offline` skips GitHub and uses the caches / built-in prompt.
+- **Sleep consolidation** (`brain/sleep.py`, weekly + `brain: sleep` comment on GitHub): like a brain replaying the day during sleep, it merges near-duplicate facts in `memory/MEMORY.md`, keeps the longer wording and newest date, and trims the oldest bullets only when over the cap. Your own `/remember` facts live only on your PC, so they never leave it.
 
 ## Fly-brain experiment
 

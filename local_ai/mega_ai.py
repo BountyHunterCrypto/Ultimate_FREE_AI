@@ -475,6 +475,45 @@ def chat_once(host: str, model: str, messages: list, options=None) -> str:
     return (data.get("message") or {}).get("content") or ""
 
 
+def html_to_text(html: str) -> str:
+    """Readable text from a web page: drop scripts/styles/tags, turn block ends into newlines, unescape entities."""
+    import html as _html
+    s = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html or "")
+    s = re.sub(r"(?is)<!--.*?-->", " ", s)
+    s = re.sub(r"(?i)<(br|/p|/div|/li|/h[1-6]|/tr)[^>]*>", "\n", s)
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    s = _html.unescape(s)
+    s = re.sub(r"[ \t\r\f\v]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n\n", s)
+    return s.strip()
+
+
+def fetch_page(url: str, timeout: float = 15, cap: int = 8000) -> str:
+    """Download a web page (http/https) and return its readable text, capped."""
+    if not re.match(r"^https?://", (url or "").strip(), re.I):
+        raise ValueError("URL must start with http:// or https://")
+    req = urllib.request.Request(url.strip(), headers={"User-Agent": "Mozilla/5.0 (mega-ai/" + VERSION + ")"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read(2_000_000).decode("utf-8", "replace")
+        ctype = (r.headers.get("Content-Type") or "").lower()
+    text = html_to_text(raw) if ("html" in ctype or "<html" in raw[:500].lower()) else raw
+    return text[:cap]
+
+
+def parse_facts(text: str, limit: int = 8) -> list:
+    """Durable facts from a model reply (lines starting with -, * or a bullet): cleaned, unique, capped."""
+    out = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*[-*\u2022]\s+(.{8,220})$", line.strip())
+        if m:
+            fact = re.sub(r"\s+", " ", m.group(1)).strip().strip('"')
+            if fact and fact.lower() not in [f.lower() for f in out]:
+                out.append(fact)
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ----------------------------------------------------------------------------- brain: memory + spreading-activation recall
 
 STOP = set(
@@ -777,6 +816,9 @@ Commands:
   /save                 save this conversation to a text file
   /brain                show brain / memory stats
   /web                  open the web chat page (in the background)
+  /web <url>            fetch a web page and pin it into this chat (then ask about it)
+  /learn                pull durable facts about you out of this chat into long-term memory
+  /compact              summarize the chat so far into a short recap (keeps long chats fast)
   /exit                 quit
 Roblox tools (auto-detected when a roblox-ai-starter repo is on this PC; /repo <path> to point at it):
   /games                list your Roblox games (latest/live version, play link)
@@ -942,6 +984,57 @@ def repl(host: str, model: str, memory_state: dict, options=None, offline: bool 
                 say("\n".join(out[-40:]) or "(no output)")
             except Exception as e:  # noqa: BLE001
                 say("Check failed to run: " + str(e))
+            continue
+        if line.startswith("/web "):
+            url = line[len("/web "):].strip()
+            try:
+                page = fetch_page(url)
+                state["pinned"] = (state.get("pinned", "") + f"\n\n=== {url} ===\n" + page)[-40000:]
+                say(f"Pinned {url} ({len(page)} chars). Now ask your question about it.")
+                say("\n".join(page.splitlines()[:6]))
+            except Exception as e:  # noqa: BLE001
+                say("Could not fetch that page: " + str(e))
+            continue
+        if line == "/learn":
+            if not history:
+                say("Nothing to learn yet - chat a bit first, then /learn.")
+                continue
+            convo = "\n".join(f"{m['role']}: {m['content']}" for m in history[-12:])
+            prompt = ("From this conversation, list up to 5 durable facts about the owner worth remembering in future chats "
+                      "(preferences, projects, decisions, hardware, goals). Reply with one fact per line starting with '- '. "
+                      "No other text. Skip small talk.\n\n" + convo[:8000])
+            try:
+                reply = chat_once(host, model, [{"role": "system", "content": "You extract durable facts."},
+                                                {"role": "user", "content": prompt}], options)
+                facts = parse_facts(reply)
+            except Exception as e:  # noqa: BLE001
+                say("Could not learn right now: " + str(e))
+                continue
+            if not facts:
+                say("No durable facts found in this conversation.")
+                continue
+            for f in facts:
+                append_memory_file(home_dir() / "memory.md", f)
+            memory_state["text"] = load_memory(offline=offline)
+            say(f"Learned {len(facts)} fact(s) and saved them to memory:")
+            for f in facts:
+                say("  - " + f)
+            continue
+        if line == "/compact":
+            if len(history) < 4:
+                say("Conversation is already short.")
+                continue
+            convo = "\n".join(f"{m['role']}: {m['content']}" for m in history)
+            try:
+                summary = chat_once(host, model, [
+                    {"role": "system", "content": "You summarize conversations so the same assistant can continue later."},
+                    {"role": "user", "content": "Summarize this conversation in at most 8 short bullet points: decisions, facts, open tasks.\n\n" + convo[:12000]}], options)
+            except Exception as e:  # noqa: BLE001
+                say("Could not compact right now: " + str(e))
+                continue
+            history = [{"role": "user", "content": "Summary of our conversation so far:\n" + summary.strip()[:4000]},
+                       {"role": "assistant", "content": "Got it - continuing from that summary."}]
+            say(f"Compacted the conversation ({len(summary)} chars kept). Memory is untouched.")
             continue
         if line.startswith("/"):
             say("Unknown command. /help shows the commands.")
